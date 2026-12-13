@@ -1,3 +1,4 @@
+import inspect
 import json
 import shutil
 import subprocess
@@ -6,7 +7,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import webview
 from loguru import logger
@@ -56,6 +57,16 @@ class PyWebAPI:
         self._mix_lock = threading.Lock()
         self._mix_stop_event: Optional[threading.Event] = None
         self._mix_process: Optional[subprocess.Popen] = None
+        self._mix_run_id = 0
+        self._mix_state: Dict[str, Any] = {
+            "stage": "idle",
+            "progress": 0,
+            "status": "Подготовка к совмещению...",
+            "installProgress": 0,
+            "error": None,
+            "running": False,
+            "ready": False,
+        }
 
         # Cache for get_files
         self.files_cache = None
@@ -288,13 +299,78 @@ class PyWebAPI:
     # MIX MENU
     # =====================
 
+    _MERGE_STAGE_LABELS = {
+        "opening": "Открытие архивов паков...",
+        "reading_items": "Чтение items_game.txt...",
+        "merging_items": "Объединение items_game.txt...",
+        "resolving_deps": "Анализ зависимостей ресурсов...",
+        "writing_vpk": "Сборка совмещённого VPK...",
+        "done": "Завершение сборки...",
+    }
+
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        target = getattr(fn, "side_effect", None)
+        if callable(target):
+            fn = target
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
+
+    def get_mix_status(self) -> Dict[str, Any]:
+        """Return current mix progress/stage snapshot so UI survives tab switches."""
+        with self._mix_lock:
+            return dict(self._mix_state)
+
+    def _update_mix_state(
+        self,
+        *,
+        run_id: Optional[int] = None,
+        stage: Optional[str] = None,
+        progress: Optional[int] = None,
+        status: Optional[str] = None,
+        install_progress: Optional[int] = None,
+        error: Any = ...,
+        running: Optional[bool] = None,
+        ready: Optional[bool] = None,
+    ) -> bool:
+        with self._mix_lock:
+            if run_id is not None and self._mix_run_id != run_id:
+                return False
+            if stage is not None:
+                self._mix_state["stage"] = stage
+            if progress is not None:
+                self._mix_state["progress"] = progress
+            if status is not None:
+                self._mix_state["status"] = status
+            if install_progress is not None:
+                self._mix_state["installProgress"] = install_progress
+            if error is not ...:
+                self._mix_state["error"] = error
+            if running is not None:
+                self._mix_state["running"] = running
+            if ready is not None:
+                self._mix_state["ready"] = ready
+            return True
+
     def _ensure_local_pack(
-        self, pack_id: str, stop_event: threading.Event
+        self,
+        pack_id: str,
+        stop_event: threading.Event,
+        on_progress: Optional[Callable[[float], None]] = None,
+        on_extract_start: Optional[Callable[[], None]] = None,
     ) -> Path:
         pack_id_str = str(pack_id)
         name_file = get_uuid_file(pack_id_str)
         local_path = Path(APP_DATA_PATH) / name_file
         if local_path.is_file():
+            if on_progress is not None:
+                on_progress(100.0)
             return local_path
 
         status, file_info = self.api.get_file(int(pack_id_str))
@@ -310,17 +386,32 @@ class PyWebAPI:
             )
         md5 = file_info.get("md5")
 
-        for _ in self.api.download_file(
+        extract_notified = False
+        for p in self.api.download_file(
             download_url, name_file, md5, stop_event=stop_event
         ):
             if stop_event.is_set():
                 raise PackMergerError("cancelled")
+            try:
+                pct = max(0.0, min(100.0, float(p)))
+            except (TypeError, ValueError):
+                continue
+            if on_progress is not None:
+                # Reserve top 12% of the pack's download range for gzip extraction.
+                on_progress(pct * 0.88)
+            if pct >= 99.9 and not extract_notified:
+                extract_notified = True
+                if on_extract_start is not None:
+                    on_extract_start()
 
         if stop_event.is_set():
             raise PackMergerError("cancelled")
 
         if not local_path.is_file():
             raise PackMergerError(f"Не удалось скачать пак #{pack_id_str}.")
+
+        if on_progress is not None:
+            on_progress(100.0)
 
         self._invalidate_cache()
         return local_path
@@ -342,16 +433,64 @@ class PyWebAPI:
             self._mix_process = None
             self.current_mix_output = None
             self.mix_running = True
+            self._mix_run_id += 1
+            run_id = self._mix_run_id
+            self._mix_state = {
+                "stage": "merging",
+                "progress": 0,
+                "status": "Подготовка к совмещению...",
+                "installProgress": 0,
+                "error": None,
+                "running": True,
+                "ready": False,
+            }
 
         def _set_process(proc: subprocess.Popen):
             with self._mix_lock:
-                if self._mix_stop_event is stop_event:
+                if self._mix_stop_event is stop_event and self._mix_run_id == run_id:
                     self._mix_process = proc
 
         def worker():
+            last_pct = -1
+            last_status = ""
+            current_status = "Подготовка к совмещению..."
+
+            def _is_active() -> bool:
+                if stop_event.is_set():
+                    return False
+                with self._mix_lock:
+                    return self._mix_run_id == run_id
+
+            def _emit_build_progress(pct: float, status_text: Optional[str] = None):
+                nonlocal last_pct, last_status, current_status
+                if not _is_active():
+                    return
+                if status_text:
+                    current_status = status_text
+                clamped = max(0, min(100, int(round(pct))))
+                if clamped < last_pct:
+                    clamped = last_pct
+                if clamped != last_pct or current_status != last_status:
+                    last_pct = clamped
+                    last_status = current_status
+                    if not self._update_mix_state(
+                        run_id=run_id,
+                        stage="merging",
+                        progress=clamped,
+                        status=current_status,
+                        running=True,
+                        ready=False,
+                    ):
+                        return
+                    self._eval_js(
+                        f"window.__lsslauncher_on_mix_build_progress?.({clamped}, {json.dumps(current_status)})"
+                    )
+
             try:
                 if main_id == sub_id:
                     raise PackMergerError("Выберите два разных пака для совмещения.")
+
+                _emit_build_progress(1, "Подготовка к совмещению...")
 
                 dota_path = self._ensure_dota_path()
                 if not dota_path:
@@ -359,38 +498,137 @@ class PyWebAPI:
                         "Не найдена директория Dota 2. Пожалуйста, укажите путь в настройках."
                     )
 
-                main_pack_path = self._ensure_local_pack(main_id, stop_event)
-                sub_pack_path = self._ensure_local_pack(sub_id, stop_event)
+                packs_dir = Path(APP_DATA_PATH)
+                need_main_dl = not (packs_dir / get_uuid_file(main_id)).is_file()
+                need_sub_dl = not (packs_dir / get_uuid_file(sub_id)).is_file()
+
+                if need_main_dl and need_sub_dl:
+                    main_range = (2.0, 25.0)
+                    sub_range = (25.0, 50.0)
+                    merge_range = (50.0, 100.0)
+                elif need_main_dl:
+                    main_range = (2.0, 40.0)
+                    sub_range = (40.0, 40.0)
+                    merge_range = (40.0, 100.0)
+                elif need_sub_dl:
+                    main_range = (2.0, 2.0)
+                    sub_range = (2.0, 40.0)
+                    merge_range = (40.0, 100.0)
+                else:
+                    main_range = (2.0, 4.0)
+                    sub_range = (4.0, 5.0)
+                    merge_range = (5.0, 100.0)
+
+                def _scale(val: float, bounds: tuple[float, float]) -> float:
+                    lo, hi = bounds
+                    return lo + (max(0.0, min(100.0, val)) / 100.0) * (hi - lo)
+
+                if need_main_dl:
+                    _emit_build_progress(main_range[0], "Скачивание основного пака...")
+                main_pack_path = self._ensure_local_pack(
+                    main_id,
+                    stop_event,
+                    on_progress=(
+                        (lambda p: _emit_build_progress(_scale(p, main_range), "Скачивание основного пака..."))
+                        if need_main_dl
+                        else None
+                    ),
+                    on_extract_start=(
+                        (lambda: _emit_build_progress(_scale(88.0, main_range), "Распаковка основного пака..."))
+                        if need_main_dl
+                        else None
+                    ),
+                )
+
+                if need_sub_dl:
+                    _emit_build_progress(sub_range[0], "Скачивание дополнительного пака...")
+                sub_pack_path = self._ensure_local_pack(
+                    sub_id,
+                    stop_event,
+                    on_progress=(
+                        (lambda p: _emit_build_progress(_scale(p, sub_range), "Скачивание дополнительного пака..."))
+                        if need_sub_dl
+                        else None
+                    ),
+                    on_extract_start=(
+                        (lambda: _emit_build_progress(_scale(88.0, sub_range), "Распаковка дополнительного пака..."))
+                        if need_sub_dl
+                        else None
+                    ),
+                )
+
+                _emit_build_progress(merge_range[0], "Запуск совмещения паков...")
 
                 output_name = f"mix_{main_id}_{sub_id}"
                 output_path = Path(APP_DATA_PATH) / output_name
 
-                merge_packs_locally(
-                    main_pack_path=main_pack_path,
-                    sub_pack_path=sub_pack_path,
-                    output_path=output_path,
-                    dota_path=dota_path,
-                    stop_event=stop_event,
-                    on_process_start=_set_process,
-                )
+                def _on_merge_progress(pct: float):
+                    _emit_build_progress(_scale(pct, merge_range))
 
-                if stop_event.is_set():
+                def _on_merge_stage(stage_key: str):
+                    label = self._MERGE_STAGE_LABELS.get(stage_key)
+                    if label:
+                        _emit_build_progress(last_pct if last_pct >= 0 else merge_range[0], label)
+
+                merge_kwargs: Dict[str, Any] = {
+                    "main_pack_path": main_pack_path,
+                    "sub_pack_path": sub_pack_path,
+                    "output_path": output_path,
+                    "dota_path": dota_path,
+                    "stop_event": stop_event,
+                    "on_process_start": _set_process,
+                }
+                if self._callable_accepts_kwarg(merge_packs_locally, "on_progress"):
+                    merge_kwargs["on_progress"] = _on_merge_progress
+                if self._callable_accepts_kwarg(merge_packs_locally, "on_stage"):
+                    merge_kwargs["on_stage"] = _on_merge_stage
+
+                merge_packs_locally(**merge_kwargs)
+
+                if not _is_active():
                     return
 
-                self.current_mix_output = output_name
+                _emit_build_progress(100, "Совмещение завершено")
+                with self._mix_lock:
+                    if self._mix_run_id != run_id or stop_event.is_set():
+                        return
+                    self.current_mix_output = output_name
+                    self._mix_state = {
+                        "stage": "ready",
+                        "progress": 100,
+                        "status": "Совмещение завершено",
+                        "installProgress": 0,
+                        "error": None,
+                        "running": False,
+                        "ready": True,
+                    }
                 self._eval_js('window.__lsslauncher_on_mix_ready?.("merge")')
             except PackMergerError as e:
-                if stop_event.is_set() or str(e) == "cancelled":
+                if not _is_active() or str(e) == "cancelled":
                     logger.info("Local mix cancelled")
                     return
                 logger.error(f"Local mix failed: {e}")
+                self._update_mix_state(
+                    run_id=run_id,
+                    stage="error",
+                    error=str(e),
+                    running=False,
+                    ready=False,
+                )
                 self._eval_js(
                     f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
                 )
             except Exception as e:
-                if stop_event.is_set():
+                if not _is_active():
                     return
                 logger.error(f"Error in start_mix: {e}")
+                self._update_mix_state(
+                    run_id=run_id,
+                    stage="error",
+                    error=str(e),
+                    running=False,
+                    ready=False,
+                )
                 self._eval_js(
                     f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
                 )
@@ -405,23 +643,37 @@ class PyWebAPI:
     def download_mix(self):
         output_name = self.current_mix_output
         if not output_name:
+            err_msg = "Совмещённый пак не найден. Запустите совмещение заново."
+            self._update_mix_state(stage="error", error=err_msg, running=False, ready=False)
             self._eval_js(
-                'window.__lsslauncher_on_mix_error?.("Совмещённый пак не найден. Запустите совмещение заново.")'
+                f"window.__lsslauncher_on_mix_error?.({json.dumps(err_msg)})"
             )
             return
+
+        with self._mix_lock:
+            run_id = self._mix_run_id
+            self._mix_state["stage"] = "downloading"
+            self._mix_state["installProgress"] = 0
+            self._mix_state["error"] = None
 
         def worker():
             try:
                 dota_path = self._ensure_dota_path()
                 if not dota_path:
                     logger.error("Dota path not found")
+                    err_msg = "Не найдена директория Dota 2. Проверьте путь в настройках."
+                    self._update_mix_state(
+                        run_id=run_id, stage="error", error=err_msg, running=False, ready=False
+                    )
                     self._eval_js(
-                        'window.__lsslauncher_on_mix_error?.("Не найдена директория Dota 2. Проверьте путь в настройках.")'
+                        f"window.__lsslauncher_on_mix_error?.({json.dumps(err_msg)})"
                     )
                     return
 
+                self._update_mix_state(run_id=run_id, stage="downloading", install_progress=25)
                 self._eval_js("window.__lsslauncher_on_mix_progress?.(25)")
                 install_pack_func(output_name, dota_path, self.api)
+                self._update_mix_state(run_id=run_id, stage="downloading", install_progress=100)
                 self._eval_js("window.__lsslauncher_on_mix_progress?.(100)")
 
                 installed = set(self.state.get("installed_packs", []))
@@ -433,9 +685,19 @@ class PyWebAPI:
                 if self.get_settings().get("soundEnabled"):
                     playsound(sound_path)
 
+                self._update_mix_state(
+                    run_id=run_id,
+                    stage="success",
+                    install_progress=100,
+                    running=False,
+                    ready=False,
+                )
                 self._eval_js("window.__lsslauncher_on_mix_done?.()")
             except Exception as e:
                 logger.error(f"Error in download_mix: {e}")
+                self._update_mix_state(
+                    run_id=run_id, stage="error", error=str(e), running=False, ready=False
+                )
                 self._eval_js(
                     f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
                 )
@@ -445,6 +707,8 @@ class PyWebAPI:
     def cancel_mix(self):
         with self._mix_lock:
             self.mix_running = False
+            self.current_mix_output = None
+            self._mix_run_id += 1
             if self._mix_stop_event is not None:
                 self._mix_stop_event.set()
             if self._mix_process is not None and self._mix_process.poll() is None:
@@ -452,6 +716,15 @@ class PyWebAPI:
                     self._mix_process.terminate()
                 except OSError:
                     pass
+            self._mix_state = {
+                "stage": "idle",
+                "progress": 0,
+                "status": "Подготовка к совмещению...",
+                "installProgress": 0,
+                "error": None,
+                "running": False,
+                "ready": False,
+            }
         logger.info("Mix canceled")
 
     # =====================

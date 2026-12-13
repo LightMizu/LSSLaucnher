@@ -133,7 +133,12 @@ func canonicalHero(token string) string {
 }
 
 // collectTransitiveRERL walks RERL dependencies inside p2 starting from seedPaths.
-func collectTransitiveRERL(p2 *VPKArchive, p2Lower map[string]*VPKEntry, seedPaths map[string]bool) map[string]bool {
+func collectTransitiveRERL(
+	p2 *VPKArchive,
+	p2Lower map[string]*VPKEntry,
+	seedPaths map[string]bool,
+	onProgress func(processed, discovered int),
+) map[string]bool {
 	deps := make(map[string]bool, len(seedPaths))
 	var stack []string
 	for p := range seedPaths {
@@ -144,16 +149,24 @@ func collectTransitiveRERL(p2 *VPKArchive, p2Lower map[string]*VPKEntry, seedPat
 		}
 	}
 
+	processed := 0
 	for len(stack) > 0 {
 		currPath := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		processed++
 
 		entry := p2.Entries[currPath]
 		if entry == nil || entry.TotalSize() == 0 || entry.TotalSize() > 32*1024*1024 {
+			if onProgress != nil {
+				onProgress(processed, len(deps))
+			}
 			continue
 		}
 		data, err := p2.ReadEntry(entry)
 		if err != nil {
+			if onProgress != nil {
+				onProgress(processed, len(deps))
+			}
 			continue
 		}
 		for _, ref := range ExtractRERLPaths(data) {
@@ -162,14 +175,42 @@ func collectTransitiveRERL(p2 *VPKArchive, p2Lower map[string]*VPKEntry, seedPat
 				stack = append(stack, depEntry.Path)
 			}
 		}
+		if onProgress != nil {
+			onProgress(processed, len(deps))
+		}
 	}
 	return deps
+}
+
+type progressEmitter struct {
+	lastPct int
+}
+
+func (e *progressEmitter) emitStage(stage string) {
+	fmt.Printf("STAGE:%s\n", stage)
+}
+
+func (e *progressEmitter) emitPct(pct int) {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	if pct > e.lastPct {
+		e.lastPct = pct
+		fmt.Printf("PROGRESS:%d\n", pct)
+	}
 }
 
 // MergePacks merges p1 (main, higher priority) and p2 (secondary) into outPath.
 // vanillaPath is optional (typically <dota2>/game/dota/pak01_dir.vpk).
 func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error {
 	start := time.Now()
+	prog := &progressEmitter{lastPct: -1}
+
+	prog.emitStage("opening")
+	prog.emitPct(5)
 
 	var vanilla, p1, p2 *VPKArchive
 	var errV, err1, err2 error
@@ -195,7 +236,8 @@ func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error 
 		vanilla = nil
 	}
 
-	fmt.Printf("PROGRESS:15\n")
+	prog.emitPct(15)
+	prog.emitStage("reading_items")
 
 	// Read items_game.txt from vanilla, p1, p2 concurrently if present.
 	var vItemsData, p1ItemsData, p2ItemsData []byte
@@ -235,7 +277,8 @@ func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error 
 		vItemsData = nil
 	}
 
-	fmt.Printf("PROGRESS:35\n")
+	prog.emitPct(30)
+	prog.emitStage("merging_items")
 
 	mergedItemsGame, blockedHeroes, p2KeptAssets, stats, err := MergeItemsGame(
 		vItemsData, p1ItemsData, p2ItemsData, p1.Entries, p2.Entries,
@@ -243,6 +286,9 @@ func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error 
 	if err != nil {
 		return fmt.Errorf("merge items_game.txt: %w", err)
 	}
+
+	prog.emitPct(45)
+	prog.emitStage("resolving_deps")
 
 	// Also mark any heroes that p1 directly modifies via hero asset paths.
 	for path := range p1.Entries {
@@ -256,9 +302,17 @@ func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error 
 	for p, e := range p2.Entries {
 		p2Lower[strings.ToLower(p)] = e
 	}
-	p2RequiredDeps := collectTransitiveRERL(p2, p2Lower, p2KeptAssets)
+	p2RequiredDeps := collectTransitiveRERL(p2, p2Lower, p2KeptAssets, func(processed, discovered int) {
+		if discovered > 0 {
+			pct := 45 + (processed*13)/discovered
+			if pct > 58 {
+				pct = 58
+			}
+			prog.emitPct(pct)
+		}
+	})
 
-	fmt.Printf("PROGRESS:55\n")
+	prog.emitPct(58)
 
 	// Assemble output entries:
 	//   1. All entries from p1 (except items_game.txt if we produced a merged one).
@@ -323,12 +377,24 @@ func MergePacks(vanillaPath, p1Path, p2Path, outPath string, dryRun bool) error 
 		outputEntries = append(outputEntries, oe)
 	}
 
-	fmt.Printf("PROGRESS:65\n")
-	if err := WriteSingleFileVPK(outPath, outputEntries); err != nil {
+	prog.emitStage("writing_vpk")
+	prog.emitPct(60)
+	if err := WriteSingleFileVPKWithProgress(outPath, outputEntries, func(writtenBytes, totalBytes uint64) {
+		if totalBytes == 0 {
+			prog.emitPct(99)
+			return
+		}
+		pct := 60 + int((writtenBytes*39)/totalBytes)
+		if pct > 99 {
+			pct = 99
+		}
+		prog.emitPct(pct)
+	}); err != nil {
 		return fmt.Errorf("write merged VPK: %w", err)
 	}
 
-	fmt.Printf("PROGRESS:100\n")
+	prog.emitStage("done")
+	prog.emitPct(100)
 	fmt.Printf("Merged %d files (p1=%d, p2_added=%d, p2_blocked=%d, items_p2_merged=%d) in %s\n",
 		len(outputEntries), len(p1.Entries), p2Added, p2Blocked, stats.P2MergedItems, time.Since(start).Round(time.Millisecond))
 	return nil

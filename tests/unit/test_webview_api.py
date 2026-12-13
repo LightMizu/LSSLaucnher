@@ -221,8 +221,218 @@ class WebViewAPIUnitTests(unittest.TestCase):
             api.cancel_mix()
 
             self.assertFalse(api.mix_running)
+            self.assertIsNone(api.current_mix_output)
             self.assertTrue(ev.is_set())
             proc.terminate.assert_called_once()
+            self.assertEqual(api.get_mix_status()["stage"], "idle")
+
+    def test_start_mix_emits_monotonic_build_progress_and_stage_labels(self):
+        with TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            packs_dir = base / "packs"
+            packs_dir.mkdir()
+            dota_dir = base / "dota"
+            dota_dir.mkdir()
+
+            api = self._make_api(base)
+            api.state["dota_path"] = str(dota_dir)
+            mock_window = MagicMock()
+
+            p1_file = packs_dir / webview_api.get_uuid_file("10")
+            p2_file = packs_dir / webview_api.get_uuid_file("20")
+            p1_file.write_bytes(b"p1")
+            p2_file.write_bytes(b"p2")
+
+            def fake_merge(
+                main_pack_path,
+                sub_pack_path,
+                output_path,
+                dota_path=None,
+                stop_event=None,
+                on_progress=None,
+                on_stage=None,
+                on_process_start=None,
+            ):
+                self.assertIsNotNone(on_progress)
+                self.assertIsNotNone(on_stage)
+                on_stage("opening")
+                on_progress(15.0)
+                on_stage("writing_vpk")
+                on_progress(75.0)
+                on_stage("done")
+                on_progress(100.0)
+                output_path.write_bytes(b"merged-vpk")
+                return output_path
+
+            with patch.object(webview_api, "APP_DATA_PATH", str(packs_dir)), patch.object(
+                api, "_get_window", return_value=mock_window
+            ), patch.object(
+                webview_api, "merge_packs_locally", side_effect=fake_merge
+            ), patch.object(
+                webview_api.threading,
+                "Thread",
+                side_effect=lambda target, daemon: MagicMock(start=target),
+            ):
+                api.start_mix("10", "20")
+
+            js_calls = [c[0][0] for c in mock_window.evaluate_js.call_args_list]
+            progress_calls = [
+                c for c in js_calls if "__lsslauncher_on_mix_build_progress" in c
+            ]
+            self.assertGreaterEqual(len(progress_calls), 4)
+            # Extract integer percents and decoded JSON status labels from JS calls.
+            import json as _json
+
+            parsed = []
+            for c in progress_calls:
+                args_str = c.split("(", 1)[1].rsplit(")", 1)[0]
+                pct_str, label_json = args_str.split(",", 1)
+                parsed.append((int(pct_str.strip()), _json.loads(label_json.strip())))
+            pcts = [p for p, _ in parsed]
+            labels = [lbl for _, lbl in parsed]
+            self.assertEqual(pcts, sorted(pcts))
+            self.assertEqual(pcts[-1], 100)
+            self.assertTrue(
+                any("Сборка совмещённого VPK" in lbl for lbl in labels)
+            )
+            self.assertEqual(
+                js_calls[-1], 'window.__lsslauncher_on_mix_ready?.("merge")'
+            )
+
+    def test_start_mix_emits_download_progress_before_merge(self):
+        with TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            packs_dir = base / "packs"
+            packs_dir.mkdir()
+            dota_dir = base / "dota"
+            dota_dir.mkdir()
+
+            api = self._make_api(base)
+            api.state["dota_path"] = str(dota_dir)
+            mock_window = MagicMock()
+
+            p2_file = packs_dir / webview_api.get_uuid_file("20")
+            p2_file.write_bytes(b"p2")
+
+            def fake_download(url, name_file, md5, stop_event=None):
+                yield 25.0
+                yield 75.0
+                (packs_dir / name_file).write_bytes(b"p1-downloaded")
+                yield 100.0
+
+            def fake_merge(
+                main_pack_path,
+                sub_pack_path,
+                output_path,
+                dota_path=None,
+                stop_event=None,
+                on_progress=None,
+                on_stage=None,
+                on_process_start=None,
+            ):
+                on_stage("writing_vpk")
+                on_progress(50.0)
+                on_progress(100.0)
+                output_path.write_bytes(b"merged-vpk")
+                return output_path
+
+            with patch.object(webview_api, "APP_DATA_PATH", str(packs_dir)), patch.object(
+                api, "_get_window", return_value=mock_window
+            ), patch.object(
+                api.api, "get_file", return_value=(200, {"download_url": "https://example.com/10.gz", "md5": "abc"})
+            ), patch.object(
+                api.api, "download_file", side_effect=fake_download
+            ), patch.object(
+                webview_api, "merge_packs_locally", side_effect=fake_merge
+            ), patch.object(
+                webview_api.threading,
+                "Thread",
+                side_effect=lambda target, daemon: MagicMock(start=target),
+            ):
+                api.start_mix("10", "20")
+
+            js_calls = [c[0][0] for c in mock_window.evaluate_js.call_args_list]
+            progress_calls = [
+                c for c in js_calls if "__lsslauncher_on_mix_build_progress" in c
+            ]
+            import json as _json
+
+            parsed = []
+            for c in progress_calls:
+                args_str = c.split("(", 1)[1].rsplit(")", 1)[0]
+                pct_str, label_json = args_str.split(",", 1)
+                parsed.append((int(pct_str.strip()), _json.loads(label_json.strip())))
+            pcts = [p for p, _ in parsed]
+            labels = [lbl for _, lbl in parsed]
+            self.assertTrue(
+                any("Скачивание основного пака" in lbl for lbl in labels)
+            )
+            self.assertTrue(
+                any("Распаковка основного пака" in lbl for lbl in labels)
+            )
+            self.assertEqual(pcts, sorted(pcts))
+            self.assertEqual(pcts[-1], 100)
+            status = api.get_mix_status()
+            self.assertEqual(status["stage"], "ready")
+            self.assertTrue(status["ready"])
+            self.assertEqual(status["progress"], 100)
+
+    def test_start_mix_cancelled_mid_merge_emits_no_ready_and_resets_status(self):
+        with TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            packs_dir = base / "packs"
+            packs_dir.mkdir()
+            dota_dir = base / "dota"
+            dota_dir.mkdir()
+
+            api = self._make_api(base)
+            api.state["dota_path"] = str(dota_dir)
+            mock_window = MagicMock()
+
+            p1_file = packs_dir / webview_api.get_uuid_file("10")
+            p2_file = packs_dir / webview_api.get_uuid_file("20")
+            p1_file.write_bytes(b"p1")
+            p2_file.write_bytes(b"p2")
+
+            def fake_merge(
+                main_pack_path,
+                sub_pack_path,
+                output_path,
+                dota_path=None,
+                stop_event=None,
+                on_progress=None,
+                on_stage=None,
+                on_process_start=None,
+            ):
+                on_stage("opening")
+                on_progress(20.0)
+                # Snapshot mid-merge status before cancel
+                mid_status = api.get_mix_status()
+                self.assertEqual(mid_status["stage"], "merging")
+                self.assertTrue(mid_status["running"])
+                self.assertGreater(mid_status["progress"], 0)
+                # User cancels mid-merge, then a late progress callback arrives
+                api.cancel_mix()
+                on_progress(95.0)
+                on_stage("done")
+                return output_path
+
+            with patch.object(webview_api, "APP_DATA_PATH", str(packs_dir)), patch.object(
+                api, "_get_window", return_value=mock_window
+            ), patch.object(
+                webview_api, "merge_packs_locally", side_effect=fake_merge
+            ), patch.object(
+                webview_api.threading,
+                "Thread",
+                side_effect=lambda target, daemon: MagicMock(start=target),
+            ):
+                api.start_mix("10", "20")
+
+            js_calls = [c[0][0] for c in mock_window.evaluate_js.call_args_list]
+            self.assertFalse(any("__lsslauncher_on_mix_ready" in c for c in js_calls))
+            self.assertFalse(any("Завершение сборки" in c for c in js_calls))
+            self.assertEqual(api.get_mix_status()["stage"], "idle")
+            self.assertIsNone(api.current_mix_output)
 
 
 if __name__ == "__main__":

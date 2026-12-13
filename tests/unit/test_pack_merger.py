@@ -122,6 +122,61 @@ class PackMergerUnitTests(unittest.TestCase):
 
             self.assertIn("bad VPK", str(ctx.exception))
 
+    def test_merge_packs_locally_reports_stages_and_clamps_progress(self):
+        with TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            p1 = base / "p1.vpk"
+            p2 = base / "p2.vpk"
+            out = base / "out.vpk"
+            p1.write_bytes(b"p1")
+            p2.write_bytes(b"p2")
+
+            progress_events = []
+            stage_events = []
+
+            class FakeProc:
+                def __init__(self, _cmd, **_kwargs):
+                    self.stdout = iter(
+                        [
+                            "STAGE:opening\n",
+                            "PROGRESS:5\n",
+                            "PROGRESS:nan\n",
+                            "PROGRESS:inf\n",
+                            "STAGE:writing_vpk\n",
+                            "PROGRESS:82\n",
+                            "PROGRESS:120\n",
+                            "STAGE:done\n",
+                        ]
+                    )
+                    self.stderr = iter([])
+                    out.write_bytes(b"merged")
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            with patch.object(
+                pack_merger, "_ensure_packmerger_binary", return_value=Path("/bin/packmerger")
+            ), patch.object(pack_merger.subprocess, "Popen", side_effect=FakeProc):
+                merge_packs_locally(
+                    p1,
+                    p2,
+                    out,
+                    on_progress=progress_events.append,
+                    on_stage=stage_events.append,
+                )
+
+            self.assertEqual(progress_events, [5.0, 82.0, 100.0])
+            self.assertEqual(stage_events, ["opening", "writing_vpk", "done"])
+
 
 if __name__ == "__main__":
     unittest.main()

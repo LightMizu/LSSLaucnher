@@ -312,3 +312,40 @@ func TestMergePacksWithoutVanillaAndSingleItemsGame(t *testing.T) {
 	}
 }
 
+func TestWriteSingleFileVPKWithProgressReportsMonotonicBytes(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "prog.vpk")
+	chunkA := make([]byte, 2*1024*1024)
+	chunkB := make([]byte, 2*1024*1024)
+	for i := range chunkA {
+		chunkA[i] = byte(i % 251)
+		chunkB[i] = byte((i + 7) % 251)
+	}
+	entries := []OutputEntry{
+		NewMemoryOutputEntry("models/a.vmdl_c", chunkA),
+		NewMemoryOutputEntry("models/b.vmdl_c", chunkB),
+	}
+
+	var calls int
+	var lastWritten uint64
+	var seenTotal uint64
+	err := WriteSingleFileVPKWithProgress(outPath, entries, func(written, total uint64) {
+		calls++
+		if written < lastWritten {
+			t.Fatalf("progress went backwards: %d < %d", written, lastWritten)
+		}
+		lastWritten = written
+		seenTotal = total
+	})
+	if err != nil {
+		t.Fatalf("WriteSingleFileVPKWithProgress: %v", err)
+	}
+	wantTotal := uint64(len(chunkA) + len(chunkB))
+	if calls < 2 {
+		t.Fatalf("expected multiple progress updates, got %d", calls)
+	}
+	if seenTotal != wantTotal || lastWritten != wantTotal {
+		t.Fatalf("final progress = (%d/%d), want (%d/%d)", lastWritten, seenTotal, wantTotal, wantTotal)
+	}
+}
+

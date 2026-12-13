@@ -334,8 +334,36 @@ func (c *fileHandleCache) closeAll() {
 	}
 }
 
+type progressTrackerWriter struct {
+	w       io.Writer
+	written uint64
+	total   uint64
+	onProg  func(writtenBytes, totalBytes uint64)
+}
+
+func (p *progressTrackerWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if n > 0 {
+		p.written += uint64(n)
+		if p.onProg != nil {
+			p.onProg(p.written, p.total)
+		}
+	}
+	return n, err
+}
+
 // WriteSingleFileVPK streams all entries into a valid Valve VPK v2 archive atomically.
 func WriteSingleFileVPK(outPath string, entries []OutputEntry) error {
+	return WriteSingleFileVPKWithProgress(outPath, entries, nil)
+}
+
+// WriteSingleFileVPKWithProgress streams all entries into a valid Valve VPK v2 archive
+// atomically, invoking onProgress as entry payload bytes are written.
+func WriteSingleFileVPKWithProgress(
+	outPath string,
+	entries []OutputEntry,
+	onProgress func(writtenBytes, totalBytes uint64),
+) error {
 	if len(entries) == 0 {
 		return errors.New("cannot write empty VPK archive")
 	}
@@ -440,11 +468,20 @@ func WriteSingleFileVPK(outPath string, entries []OutputEntry) error {
 	handles := newFileHandleCache()
 	defer handles.closeAll()
 
+	var payloadWriter io.Writer = mw
+	if onProgress != nil {
+		payloadWriter = &progressTrackerWriter{
+			w:      mw,
+			total:  totalData,
+			onProg: onProgress,
+		}
+	}
+
 	copyBuf := make([]byte, 1024*1024)
 	for idx := range entries {
 		e := &entries[idx]
 		if e.Data != nil {
-			if _, err := mw.Write(e.Data); err != nil {
+			if _, err := payloadWriter.Write(e.Data); err != nil {
 				return fmt.Errorf("write entry %s: %w", e.Path, err)
 			}
 			continue
@@ -454,7 +491,7 @@ func WriteSingleFileVPK(outPath string, entries []OutputEntry) error {
 			return fmt.Errorf("entry %s has no data source", e.Path)
 		}
 		if len(src.Preload) > 0 {
-			if _, err := mw.Write(src.Preload); err != nil {
+			if _, err := payloadWriter.Write(src.Preload); err != nil {
 				return fmt.Errorf("write preload %s: %w", e.Path, err)
 			}
 		}
@@ -469,10 +506,13 @@ func WriteSingleFileVPK(outPath string, entries []OutputEntry) error {
 				offset += src.Source.HeaderSize + int64(src.Source.TreeSize)
 			}
 			sr := io.NewSectionReader(sf, offset, int64(src.Length))
-			if _, err := io.CopyBuffer(mw, sr, copyBuf); err != nil {
+			if _, err := io.CopyBuffer(payloadWriter, sr, copyBuf); err != nil {
 				return fmt.Errorf("copy entry %s: %w", e.Path, err)
 			}
 		}
+	}
+	if onProgress != nil {
+		onProgress(totalData, totalData)
 	}
 
 	// Compute Valve VPK v2 OtherMD5 section (48 bytes).

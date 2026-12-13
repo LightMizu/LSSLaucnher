@@ -1,3 +1,4 @@
+import math
 import os
 import platform
 import shutil
@@ -92,6 +93,7 @@ def merge_packs_locally(
     dota_path: Optional[str | Path] = None,
     stop_event: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[float], None]] = None,
+    on_stage: Optional[Callable[[str], None]] = None,
     on_process_start: Optional[Callable[[subprocess.Popen], None]] = None,
 ) -> Path:
     """Run the local Go packmerger binary to combine two VPK packs into output_path."""
@@ -162,9 +164,16 @@ def merge_packs_locally(
                 if stripped.startswith("PROGRESS:"):
                     if on_progress is not None:
                         try:
-                            on_progress(float(stripped.split(":", 1)[1]))
+                            val = float(stripped.split(":", 1)[1].split(":", 1)[0])
+                            if math.isfinite(val):
+                                on_progress(max(0.0, min(100.0, val)))
                         except ValueError:
                             pass
+                elif stripped.startswith("STAGE:"):
+                    if on_stage is not None:
+                        stage_name = stripped.split(":", 1)[1].strip()
+                        if stage_name:
+                            on_stage(stage_name)
                 else:
                     logger.info(f"[packmerger] {stripped}")
 
