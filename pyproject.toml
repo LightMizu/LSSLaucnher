@@ -19,8 +19,6 @@ dependencies = [
     "qtpy>=2.4.3",
     "pyqt6>=6.10.2",
     "pyqt6-webengine>=6.10.0",
-    "pygobject>=3.58.0",
-    "pycairo>=1.29.1",
 ]
 
 [tool.uv.extra-build-dependencies]
