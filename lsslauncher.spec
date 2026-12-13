@@ -1,10 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+
+packmerger_binaries = []
+for candidate in (Path("packmerger/packmerger.exe"), Path("packmerger/packmerger")):
+    if candidate.is_file():
+        packmerger_binaries.append((str(candidate), "packmerger"))
 
 
 a = Analysis(
     ["src/main.py"],
     pathex=["src"],
-    binaries=[],
+    binaries=packmerger_binaries,
     datas=[("src/assets", "assets"), ("ui", "ui")],
     hiddenimports=["webview_api"],
     hookspath=[],

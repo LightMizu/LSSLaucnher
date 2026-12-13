@@ -1,9 +1,10 @@
 import json
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from logging import log
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -13,10 +14,11 @@ from playsound3 import playsound
 
 from utils.api import API
 from utils.auth import AuthUtil
-from utils.helpers import get_folder, get_uuid_file, human_readable_size
+from utils.helpers import get_folder, get_uuid_file, human_readable_size, open_folder
 from utils.install_pack import (
     APP_DATA_PATH,
     CustomPackInstallError,
+    PackFileNotFoundError,
     delete_pack,
     get_dota2_install_path,
     launch_dota,
@@ -25,6 +27,7 @@ from utils.install_pack import (
 from utils.install_pack import (
     install_pack as install_pack_func,
 )
+from utils.pack_merger import PackMergerError, merge_packs_locally
 
 PERSISTENCE_FILE = Path(get_folder()) / "persistence.json"
 current_dir = Path(__file__).parent
@@ -48,8 +51,11 @@ class PyWebAPI:
         if self.state.get("token"):
             self.api.token = self.state["token"]
 
-        self.current_mix_result_key = None
+        self.current_mix_output: Optional[str] = None
         self.mix_running = False
+        self._mix_lock = threading.Lock()
+        self._mix_stop_event: Optional[threading.Event] = None
+        self._mix_process: Optional[subprocess.Popen] = None
 
         # Cache for get_files
         self.files_cache = None
@@ -96,6 +102,11 @@ class PyWebAPI:
         if webview.windows:
             return webview.windows[0]
         return None
+
+    def _eval_js(self, script: str):
+        window = self._get_window()
+        if window is not None:
+            window.evaluate_js(script)
 
     # =====================
     # GENERAL
@@ -153,11 +164,9 @@ class PyWebAPI:
 
     def open_pack_dir(self):
         try:
-            import os
-
             packs_path = Path(APP_DATA_PATH)
             if packs_path.exists():
-                os.startfile(str(packs_path))
+                open_folder(packs_path)
             else:
                 logger.error(f"Pack directory not found: {packs_path}")
         except Exception as e:
@@ -165,21 +174,24 @@ class PyWebAPI:
 
     def open_log_folder(self):
         try:
-            import os
-
-            APP_LOG_PATH = Path(get_folder()) / "logs"
-            log_path = Path(APP_LOG_PATH)
+            log_path = Path(get_folder()) / "logs"
             if log_path.exists():
-                os.startfile(str(log_path))
+                open_folder(log_path)
             else:
-                logger.error(f"Log directory not found: {packs_path}")
+                logger.error(f"Log directory not found: {log_path}")
         except Exception as e:
             logger.error(f"Failed to open log directory: {e}")
 
     def delete_cache(self):
-        import shutil
-
-        shutil.rmtree(Path(APP_DATA_PATH))
+        try:
+            packs_path = Path(APP_DATA_PATH)
+            if packs_path.exists():
+                shutil.rmtree(packs_path)
+            self._invalidate_cache()
+            return {"ok": True}
+        except Exception as e:
+            logger.error(f"Failed to delete cache: {e}")
+            return {"ok": False, "error": str(e)}
 
     # =====================
     # SHOP
@@ -276,97 +288,184 @@ class PyWebAPI:
     # MIX MENU
     # =====================
 
+    def _ensure_local_pack(
+        self, pack_id: str, stop_event: threading.Event
+    ) -> Path:
+        pack_id_str = str(pack_id)
+        name_file = get_uuid_file(pack_id_str)
+        local_path = Path(APP_DATA_PATH) / name_file
+        if local_path.is_file():
+            return local_path
+
+        status, file_info = self.api.get_file(int(pack_id_str))
+        if status != 200 or not isinstance(file_info, dict):
+            raise PackMergerError(
+                f"Не удалось получить данные пака #{pack_id_str} (код {status})."
+            )
+
+        download_url = file_info.get("download_url")
+        if not download_url:
+            raise PackMergerError(
+                f"Не найдена ссылка для скачивания пака #{pack_id_str}."
+            )
+        md5 = file_info.get("md5")
+
+        for _ in self.api.download_file(
+            download_url, name_file, md5, stop_event=stop_event
+        ):
+            if stop_event.is_set():
+                raise PackMergerError("cancelled")
+
+        if stop_event.is_set():
+            raise PackMergerError("cancelled")
+
+        if not local_path.is_file():
+            raise PackMergerError(f"Не удалось скачать пак #{pack_id_str}.")
+
+        self._invalidate_cache()
+        return local_path
+
     def start_mix(self, mainId: str, subId: str):
+        main_id = str(mainId)
+        sub_id = str(subId)
+
+        with self._mix_lock:
+            if self._mix_stop_event is not None:
+                self._mix_stop_event.set()
+            if self._mix_process is not None and self._mix_process.poll() is None:
+                try:
+                    self._mix_process.terminate()
+                except OSError:
+                    pass
+            stop_event = threading.Event()
+            self._mix_stop_event = stop_event
+            self._mix_process = None
+            self.current_mix_output = None
+            self.mix_running = True
+
+        def _set_process(proc: subprocess.Popen):
+            with self._mix_lock:
+                if self._mix_stop_event is stop_event:
+                    self._mix_process = proc
 
         def worker():
             try:
-                # 1. Resolve IDs to keys
-                status, files = self.api.get_files(0, 100)
-                main_file = next(
-                    (f for f in files if str(f["id"]) == str(mainId)), None
-                )
-                sub_file = next((f for f in files if str(f["id"]) == str(subId)), None)
+                if main_id == sub_id:
+                    raise PackMergerError("Выберите два разных пака для совмещения.")
 
-                if not main_file or not sub_file:
-                    logger.error("Could not find files for mix")
+                dota_path = self._ensure_dota_path()
+                if not dota_path:
+                    raise PackMergerError(
+                        "Не найдена директория Dota 2. Пожалуйста, укажите путь в настройках."
+                    )
+
+                main_pack_path = self._ensure_local_pack(main_id, stop_event)
+                sub_pack_path = self._ensure_local_pack(sub_id, stop_event)
+
+                output_name = f"mix_{main_id}_{sub_id}"
+                output_path = Path(APP_DATA_PATH) / output_name
+
+                merge_packs_locally(
+                    main_pack_path=main_pack_path,
+                    sub_pack_path=sub_pack_path,
+                    output_path=output_path,
+                    dota_path=dota_path,
+                    stop_event=stop_event,
+                    on_process_start=_set_process,
+                )
+
+                if stop_event.is_set():
                     return
 
-                # 2. Start merge task
-                status, task_id = self.api.merge_pack(
-                    main_file["s3_key"], sub_file["s3_key"]
-                )
-                if status != 200:
-                    logger.error(f"Merge failed to start: {status}")
+                self.current_mix_output = output_name
+                self._eval_js('window.__lsslauncher_on_mix_ready?.("merge")')
+            except PackMergerError as e:
+                if stop_event.is_set() or str(e) == "cancelled":
+                    logger.info("Local mix cancelled")
                     return
-
-                # 3. Poll for completion
-                self.mix_running = True
-                result_key = None
-                for _ in range(60 * 20):  # 60 seconds timeout (approx)
-                    if not self.mix_running:
-                        break
-                    time.sleep(1)
-                    s_code, task_data = self.api.get_task_status(task_id)
-                    if task_data.get("progress") == "Status.DONE":
-                        result_key = task_data.get("result_key")
-                        break
-
-                if result_key:
-                    self.current_mix_result_key = result_key
-                    webview.windows[0].evaluate_js(
-                        f'window.__lsslauncher_on_mix_ready?.("merge")'
-                    )
-                else:
-                    logger.error("Merge timed out or failed")
-                    webview.windows[0].evaluate_js(
-                        f'window.__lsslauncher_on_mix_error?.("Черезмерное ожидание")'
-                    )
+                logger.error(f"Local mix failed: {e}")
+                self._eval_js(
+                    f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
+                )
             except Exception as e:
+                if stop_event.is_set():
+                    return
                 logger.error(f"Error in start_mix: {e}")
+                self._eval_js(
+                    f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
+                )
+            finally:
+                with self._mix_lock:
+                    if self._mix_stop_event is stop_event:
+                        self._mix_process = None
+                        self.mix_running = False
 
         threading.Thread(target=worker, daemon=True).start()
 
     def download_mix(self):
-        if not self.current_mix_result_key:
+        output_name = self.current_mix_output
+        if not output_name:
+            self._eval_js(
+                'window.__lsslauncher_on_mix_error?.("Совмещённый пак не найден. Запустите совмещение заново.")'
+            )
             return
 
         def worker():
             try:
-                uuid = Path(self.current_mix_result_key).stem
-                url = f"https://{self.current_mix_result_key}"  # Assuming result_key is partial URL based on merge.py
-                # merge.py: f"https://{self.result_key}"
-
-                # Verify dota path
                 dota_path = self._ensure_dota_path()
                 if not dota_path:
                     logger.error("Dota path not found")
+                    self._eval_js(
+                        'window.__lsslauncher_on_mix_error?.("Не найдена директория Dota 2. Проверьте путь в настройках.")'
+                    )
                     return
 
-                for progress in self.api.download_file(url, uuid, None):
-                    webview.windows[0].evaluate_js(
-                        f"window.__lsslauncher_on_mix_progress?.({progress})"
-                    )
+                self._eval_js("window.__lsslauncher_on_mix_progress?.(25)")
+                install_pack_func(output_name, dota_path, self.api)
+                self._eval_js("window.__lsslauncher_on_mix_progress?.(100)")
 
-                install_pack_func(uuid, dota_path, self.api)
+                installed = set(self.state.get("installed_packs", []))
+                installed.add(str(output_name))
+                self.state["installed_packs"] = list(installed)
+                self._save_state()
+                self._invalidate_cache()
 
-                webview.windows[0].evaluate_js("window.__lsslauncher_on_mix_done?.()")
+                if self.get_settings().get("soundEnabled"):
+                    playsound(sound_path)
+
+                self._eval_js("window.__lsslauncher_on_mix_done?.()")
             except Exception as e:
                 logger.error(f"Error in download_mix: {e}")
+                self._eval_js(
+                    f"window.__lsslauncher_on_mix_error?.({json.dumps(str(e))})"
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
     def cancel_mix(self):
-        self.mix_running = False
-        print("Mix canceled")
+        with self._mix_lock:
+            self.mix_running = False
+            if self._mix_stop_event is not None:
+                self._mix_stop_event.set()
+            if self._mix_process is not None and self._mix_process.poll() is None:
+                try:
+                    self._mix_process.terminate()
+                except OSError:
+                    pass
+        logger.info("Mix canceled")
 
     # =====================
     # HOME MENU
     # =====================
     def close(self):
-        webview.windows[0].destroy()
+        window = self._get_window()
+        if window is not None:
+            window.destroy()
 
     def minimize(self):
-        webview.windows[0].minimize()
+        window = self._get_window()
+        if window is not None:
+            window.minimize()
 
     def launch_game(self):
         launch_dota()
@@ -375,18 +474,14 @@ class PyWebAPI:
         dota_path = self._ensure_dota_path()
         if dota_path:
             patch_dota(dota_path)
-            webview.windows[0].evaluate_js(
-                f"window.__lsslauncher_on_update_fix_done?.()"
-            )
+            self._eval_js("window.__lsslauncher_on_update_fix_done?.()")
 
     def uninstall_pack(self):
         # Maybe delete pack?
         dota_path = self._ensure_dota_path()
         if dota_path:
             delete_pack(dota_path)
-            webview.windows[0].evaluate_js(
-                f"window.__lsslauncher_on_delete_pack_done?.()"
-            )
+            self._eval_js("window.__lsslauncher_on_delete_pack_done?.()")
             self.state["installed_packs"] = []
             self._save_state()
             self._invalidate_cache()
@@ -414,9 +509,10 @@ class PyWebAPI:
         def worker():
             try:
                 status, file_info = self.api.get_file(int(id))
+                js_id = json.dumps(id)
                 if status != 200:
-                    webview.windows[0].evaluate_js(
-                        f"window.__lsslauncher_on_download_error?.('{id}', 'file info error')"
+                    self._eval_js(
+                        f"window.__lsslauncher_on_download_error?.({js_id}, 'file info error')"
                     )
                     return
 
@@ -429,24 +525,22 @@ class PyWebAPI:
                 ):
                     if ev.is_set():
                         return
-                    webview.windows[0].evaluate_js(
-                        f"window.__lsslauncher_on_download_progress?.('{id}', {p})"
+                    self._eval_js(
+                        f"window.__lsslauncher_on_download_progress?.({js_id}, {float(p)})"
                     )
 
                 if ev.is_set():
                     return
 
-                webview.windows[0].evaluate_js(
-                    f"window.__lsslauncher_on_download_done?.('{id}')"
-                )
+                self._eval_js(f"window.__lsslauncher_on_download_done?.({js_id})")
                 if self.get_settings().get("soundEnabled"):
                     playsound(sound_path)
                 self._invalidate_cache()
 
             except Exception as e:
                 logger.error(f"Download pack failed: {e}")
-                webview.windows[0].evaluate_js(
-                    f"window.__lsslauncher_on_download_error?.('{id}', 'error')"
+                self._eval_js(
+                    f"window.__lsslauncher_on_download_error?.({json.dumps(id)}, 'error')"
                 )
             finally:
                 with self._download_lock:
@@ -470,19 +564,22 @@ class PyWebAPI:
             self.state["installed_packs"] = list(installed)
             self._save_state()
             self._invalidate_cache()
-            webview.windows[0].evaluate_js(f"window.__lsslauncher_on_install_done?.()")
+            self._eval_js("window.__lsslauncher_on_install_done?.()")
 
-        except FileNotFoundError:
-            webview.windows[0].evaluate_js(
-                f"window.__lsslauncher_set_modal?.(true, 'Установленная не верная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
+        except PackFileNotFoundError:
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Файл пака не найден. Пожалуйста, скачайте пак заново.')"
             )
             logger.error(f"Pack file not found for installation: {id}")
+        except FileNotFoundError:
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Установлена неверная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
+            )
+            logger.error(f"Dota 2 directory is invalid for installation: {dota_path}")
         except CustomPackInstallError as e:
-            window = self._get_window()
-            if window:
-                window.evaluate_js(
-                    f"window.__lsslauncher_set_modal?.(true, {json.dumps(str(e))})"
-                )
+            self._eval_js(
+                f"window.__lsslauncher_set_modal?.(true, {json.dumps(str(e))})"
+            )
             logger.error(f"Install pack failed: {e}")
         except Exception as e:
             logger.error(f"Install pack failed: {e}")
@@ -500,11 +597,17 @@ class PyWebAPI:
 
     def open_pack_screenshots(self, id: str):
         # Check if we can get URL from file info
+        default_url = "https://t.me/screenshotsofpacks"
         status, file_info = self.api.get_file(int(id))
+        url = default_url
+        if status == 200 and isinstance(file_info, dict):
+            url = (
+                file_info.get("screenshots")
+                or file_info.get("screenshost")
+                or default_url
+            )
         threading.Thread(
-            target=lambda: webbrowser.open(
-                file_info.get("screenshost", "https://t.me/screenshotsofpacks")
-            ),
+            target=lambda: webbrowser.open(url),
             daemon=True,
         ).start()
 
@@ -522,25 +625,24 @@ class PyWebAPI:
                     ]
 
                 js_list = json.dumps(files)
-                window = self._get_window()
-                if window:
-                    window.evaluate_js(
-                        f"window.__lsslauncher_select_custom?.({js_list})"
-                    )
+                self._eval_js(f"window.__lsslauncher_select_custom?.({js_list})")
             except Exception as e:
                 logger.error(f"add_custom_pack failed: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
     def selected_custom(self, pack: str):
+        # Prevent path traversal outside APP_DATA_PATH.
+        if not isinstance(pack, str) or not pack or Path(pack).name != pack:
+            logger.error(f"Rejected invalid custom pack filename: {pack!r}")
+            return {"ok": False, "error": "invalid_pack_name"}
+
         # Install a custom pack selected from the packs folder
         dota_path = self._ensure_dota_path()
         if not dota_path:
-            window = self._get_window()
-            if window:
-                window.evaluate_js(
-                    "window.__lsslauncher_set_modal?.(true, 'Установленная не верная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
-                )
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Установлена неверная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
+            )
             return {"ok": False, "error": "dota_path_not_found"}
 
         try:
@@ -553,20 +655,22 @@ class PyWebAPI:
             self._save_state()
             self._invalidate_cache()
             return {"ok": True}
-        except FileNotFoundError:
-            window = self._get_window()
-            if window:
-                window.evaluate_js(
-                    "window.__lsslauncher_set_modal?.(true, 'Установленная не верная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
-                )
+        except PackFileNotFoundError:
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Файл выбранного пака не найден в папке packs.')"
+            )
             logger.error(f"Selected custom pack file not found: {pack}")
             return {"ok": False, "error": "file_not_found"}
+        except FileNotFoundError:
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Установлена неверная директория Dota 2. Пожалуйста, проверьте путь в настройках.')"
+            )
+            logger.error(f"Dota 2 directory is invalid for custom pack: {dota_path}")
+            return {"ok": False, "error": "invalid_dota_path"}
         except CustomPackInstallError as e:
-            window = self._get_window()
-            if window:
-                window.evaluate_js(
-                    f"window.__lsslauncher_set_modal?.(true, {json.dumps(str(e))})"
-                )
+            self._eval_js(
+                f"window.__lsslauncher_set_modal?.(true, {json.dumps(str(e))})"
+            )
             logger.error(f"selected_custom failed: {e}")
             return {"ok": False, "error": "invalid_custom_pack", "message": str(e)}
         except Exception as e:
@@ -603,7 +707,7 @@ class PyWebAPI:
         resolved = str(path.resolve())
         self.state["dota_path"] = resolved
         self._save_state()
-        logger.success("resolved_path", resolved)
+        logger.success(f"resolved_path: {resolved}")
         return {"ok": True, "dota_path": resolved}
 
     def select_game_folder(self):

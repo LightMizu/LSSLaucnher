@@ -20,6 +20,10 @@ class CustomPackInstallError(Exception):
     pass
 
 
+class PackFileNotFoundError(FileNotFoundError):
+    pass
+
+
 def get_dota2_install_path():
     """
     Returns the Dota 2 installation folder path as a string, or None if not found.
@@ -123,7 +127,7 @@ def _clear_installed_vpks(vpk_folder: Path):
 
 def _install_single_vpk(vpk_file: Path, vpk_folder: Path) -> list[Path]:
     if not vpk_file.is_file():
-        raise FileNotFoundError(vpk_file)
+        raise PackFileNotFoundError(vpk_file)
 
     _clear_installed_vpks(vpk_folder)
     dest_vpk = vpk_folder / "pak01_dir.vpk"
@@ -133,7 +137,7 @@ def _install_single_vpk(vpk_file: Path, vpk_folder: Path) -> list[Path]:
 
 def _install_zip_pack(zip_path: Path, vpk_folder: Path) -> list[Path]:
     if not zip_path.is_file():
-        raise FileNotFoundError(zip_path)
+        raise PackFileNotFoundError(zip_path)
 
     logger.info(f"Extracting custom pack archive '{zip_path.name}'")
     with tempfile.TemporaryDirectory(prefix="lsslauncher-pack-") as temp_dir:

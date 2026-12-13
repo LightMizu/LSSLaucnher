@@ -3,15 +3,15 @@ import sys
 from pathlib import Path
 
 # Add src to sys.path to ensure imports work correctly if run from outside
+current_dir = Path(__file__).parent
+if str(current_dir) not in sys.path:
+    sys.path.append(str(current_dir))
+
 import webview
 from loguru import logger
 
 from utils.helpers import get_folder
 from webview_api import PyWebAPI
-
-current_dir = Path(__file__).parent
-if str(current_dir) not in sys.path:
-    sys.path.append(str(current_dir))
 
 APP_LOG_PATH = Path(get_folder()) / "logs"
 

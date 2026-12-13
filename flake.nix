@@ -40,6 +40,13 @@
         playsound3
       ]);
 
+      packmerger = pkgs.buildGoModule {
+        pname = "packmerger";
+        version = "0.1.0";
+        src = ./packmerger;
+        vendorHash = null;
+      };
+
       launcher = pkgs.stdenvNoCC.mkDerivation {
         pname = "lss-launcher";
         version = "0.1.0";
@@ -56,7 +63,7 @@
           makeWrapper ${python}/bin/python "$out/bin/lss-launcher" \
             "''${qtWrapperArgs[@]}" \
             --set QT_API pyqt6 \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.mpv ]} \
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.mpv packmerger ]} \
             --add-flags "$out/share/lss-launcher/src/main.py"
           runHook postInstall
         '';
@@ -70,7 +77,7 @@
 
       devShells.${system}.default = pkgs.mkShell {
         inputsFrom = [ launcher ];
-        packages = [ python pkgs.mpv ];
+        packages = [ python pkgs.mpv pkgs.go packmerger ];
         shellHook = ''
           export QT_API=pyqt6
           export QT_PLUGIN_PATH="${pkgs.qt6.qtbase}/lib/qt-6/plugins:${pkgs.qt6.qtwayland}/lib/qt-6/plugins''${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"

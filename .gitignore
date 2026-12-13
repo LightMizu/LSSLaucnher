@@ -89,7 +89,6 @@ target/
 build/*
 # Jupyter Notebook
 .ipynb_checkpoints
-persistence.json
 # IPython
 profile_default/
 ipython_config.py
@@ -183,4 +182,8 @@ pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
 packs/*
+logs/
 persistence.json
+result
+packmerger/packmerger
+packmerger/packmerger.exe

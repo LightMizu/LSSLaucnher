@@ -34,13 +34,13 @@ def human_readable_size(num_bytes: int, decimal_places: int = 2) -> str:
 
 
 def open_folder(path):
-    
+    path_str = str(path)
     if platform.system() == "Windows":
-        subprocess.Popen(["explorer", path])
+        subprocess.Popen(["explorer", path_str])
     elif platform.system() == "Darwin":  # macOS
-        subprocess.Popen(["open", path])
+        subprocess.Popen(["open", path_str])
     else:  # Linux
-        subprocess.Popen(["xdg-open", path])
+        subprocess.Popen(["xdg-open", path_str])
 
 def get_folder():
     if getattr(sys, 'frozen', False):

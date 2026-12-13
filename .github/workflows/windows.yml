@@ -1,17 +1,57 @@
-name: Windows Build
+name: Launcher CI/CD
 
 on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
   workflow_dispatch:
+
+concurrency:
+  group: lss-launcher-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   PYTHON_VERSION: 3.13.7
-  FLET_CLI_VERSION: 0.28.3
   PYTHONUTF8: 1
-  FLET_CLI_NO_RICH_OUTPUT: 1
   UV_NO_PROGRESS: 1
 
 jobs:
-  build:
+  ci:
+    name: Tests & Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build & Test Go packmerger
+        working-directory: packmerger
+        run: |
+          go vet ./...
+          go test -count=1 -v ./...
+          go build -o packmerger .
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install Python dependencies
+        run: uv sync --frozen
+
+      - name: Run Python tests (unit, integration, e2e)
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Security scan (Bandit)
+        run: uvx bandit -r src -ll
+
+  build-windows:
+    name: Build Windows Launcher & Installer
+    needs: ci
     runs-on: windows-latest
 
     steps:
@@ -20,6 +60,15 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build packmerger.exe
+        working-directory: packmerger
+        run: go build -o packmerger.exe .
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -35,8 +84,14 @@ jobs:
           --icon build_assets/setup.ico
           --name update
           --add-data "build_assets;build_assets"
-          --collect-all flet
           --uac-admin
+
+      - name: Compute SHA256 for lsslauncher.exe
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/lsslauncher.exe").Hash.ToLower()
+          Set-Content -Path "dist/lsslauncher.exe.sha256" -Value $hash -NoNewline
+          Write-Host "lsslauncher.exe SHA256: $hash"
 
       - name: Install Inno Setup
         run: choco install innosetup --yes
@@ -48,11 +103,78 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-build-artifact
-          path: dist
+          path: |
+            dist/lsslauncher.exe
+            dist/lsslauncher.exe.sha256
+            dist/update.exe
           if-no-files-found: error
 
-      - name: Upload installer
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: installer
           path: Output/mysetup.exe
+          if-no-files-found: error
+
+  deploy-host:
+    name: Upload Release to Host
+    needs: build-windows
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+
+      - name: Check deploy secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "ERROR: Configure DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY secrets in GitHub repository settings." >&2
+            exit 1
+          fi
+
+      - name: Upload binaries to host (preserving Nginx hardlinks)
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          STAGE="/tmp/lss-release-${GITHUB_RUN_ID}"
+          SSH_OPTS="-i ~/.ssh/deploy_key -p ${DEPLOY_PORT}"
+
+          ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${STAGE}'"
+          scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" \
+            release/windows-build-artifact/lsslauncher.exe \
+            release/windows-build-artifact/lsslauncher.exe.sha256 \
+            release/installer/mysetup.exe \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:${STAGE}/"
+
+          ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "bash -s" <<EOF
+          set -euo pipefail
+          EXPECTED=\$(tr -d ' \r\n' < "${STAGE}/lsslauncher.exe.sha256")
+          ACTUAL=\$(sha256sum "${STAGE}/lsslauncher.exe" | awk '{print \$1}')
+          if [ "\$EXPECTED" != "\$ACTUAL" ]; then
+            echo "SHA256 mismatch: expected=\$EXPECTED actual=\$ACTUAL" >&2
+            rm -rf "${STAGE}"
+            exit 1
+          fi
+          # Overwrite in-place so existing hardlinks to /usr/share/nginx/* stay intact without sudo.
+          cat "${STAGE}/lsslauncher.exe" > ~/lsslauncher.exe
+          cat "${STAGE}/mysetup.exe" > ~/installer.exe
+          printf '%s\n' "\$ACTUAL" > ~/lsslauncher.exe.sha256
+          rm -rf "${STAGE}"
+          echo "Published lsslauncher.exe (sha256=\$ACTUAL) and installer.exe"
+          EOF

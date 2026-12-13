@@ -20,7 +20,7 @@ def is_dota2_running():
 
 def calculate_hashes(file_path: Path):
     logger.info(f"Calculating SHA1 and CRC32 for {file_path}")
-    sha1 = hashlib.sha1()
+    sha1 = hashlib.sha1(usedforsecurity=False)
     crc32 = 0
     with open(file_path, 'rb') as f:
         while chunk := f.read(4096):
@@ -127,7 +127,10 @@ def modify_dota_signatures(dota_signatures_path: Path, sha1: str, crc32: str):
 def get_default_gi(output_file):
     logger.info("Get default gi file")
     try:
-        response = requests.get("https://raw.githubusercontent.com/SteamDatabase/GameTracking-Dota2/refs/heads/master/game/dota/gameinfo_branchspecific.gi")
+        response = requests.get(
+            "https://raw.githubusercontent.com/SteamDatabase/GameTracking-Dota2/refs/heads/master/game/dota/gameinfo_branchspecific.gi",
+            timeout=15,
+        )
         response.raise_for_status()  # проверка на ошибки HTTP
 
         with open(output_file, "wb") as f:
@@ -180,6 +183,8 @@ def patch_dota(dota_path: str):
     mod_dir_path = game_path / f"game/{DOTA_MOD_FOLDER}"
     
     reset_sign(dota_signatures_path)
+    if dota_signatures_path.exists():
+        backup_file(dota_signatures_path, ".signatures_backup")
     gameinfo_patched, dota_signatures_patched = validate_patch_state(gameinfo_path, dota_signatures_path)
 
     if not gameinfo_patched:
@@ -213,6 +218,9 @@ def restore_dota(dota_path: str):
     if backup_signatures.exists():
         shutil.copy(backup_signatures, dota_signatures_path)
         logger.info("Restored dota.signatures from backup")
+    elif dota_signatures_path.exists():
+        logger.warning("No backup found for dota.signatures, resetting patch entries")
+        reset_sign(dota_signatures_path)
     else:
         logger.warning("No backup found for dota.signatures")
 

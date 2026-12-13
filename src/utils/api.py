@@ -66,7 +66,7 @@ class API:
         }
 
         try:
-            response = requests.get(f"{URL}/users/me", headers=headers)
+            response = requests.get(f"{URL}/users/me", headers=headers, timeout=15)
             logger.info(
                 f"User info request returned status code {response.status_code}"
             )
@@ -88,7 +88,9 @@ class API:
         }
 
         try:
-            response = requests.get(f"{URL}/files/", headers=headers, params=param)
+            response = requests.get(
+                f"{URL}/files/", headers=headers, params=param, timeout=15
+            )
             logger.info(
                 f"Files list request returned status code {response.status_code}"
             )
@@ -105,7 +107,9 @@ class API:
         }
 
         try:
-            response = requests.get(f"{URL}/files/{id_file}", headers=headers)
+            response = requests.get(
+                f"{URL}/files/{id_file}", headers=headers, timeout=15
+            )
             logger.info(
                 f"File info request returned status code {response.status_code}"
             )
@@ -127,7 +131,7 @@ class API:
         if os.path.isfile(local_filename):
             if hash_file:
                 logger.info(f"Checking hash for existing file '{local_filename}'")
-                md5_local = hashlib.md5()
+                md5_local = hashlib.md5(usedforsecurity=False)
                 with open(local_filename, "rb") as f:
                     for chunk in iter(lambda: f.read(8192), b""):
                         md5_local.update(chunk)
@@ -210,7 +214,9 @@ class API:
         }
         data = {"first_key": s3_key_main, "second_key": s3_key_second}
         try:
-            response = requests.post(f"{URL}/files/merge", headers=headers, json=data)
+            response = requests.post(
+                f"{URL}/files/merge", headers=headers, json=data, timeout=15
+            )
             logger.info(
                 f"Task merge added returned status code {response.status_code} with task_id {response.json()}"
             )
@@ -226,7 +232,7 @@ class API:
             "Authorization": self.token,
         }
         try:
-            response = requests.get(f"{URL}/task/{task_id}", headers=headers)
+            response = requests.get(f"{URL}/task/{task_id}", headers=headers, timeout=15)
             return response.status_code, response.json()
         except Exception as e:
             logger.error(f" Failed to get task {e}")
