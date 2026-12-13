@@ -183,6 +183,10 @@ class WebViewAPIUnitTests(unittest.TestCase):
             ), patch.object(api, "_get_window", return_value=mock_window), patch.object(
                 webview_api, "install_pack_func"
             ) as mock_install, patch.object(
+                webview_api,
+                "playsound",
+                side_effect=RuntimeError("No supported audio backends on this system!"),
+            ), patch.object(
                 webview_api.threading,
                 "Thread",
                 side_effect=lambda target, daemon: MagicMock(start=target),
@@ -191,6 +195,7 @@ class WebViewAPIUnitTests(unittest.TestCase):
                 mock_install.assert_called_once_with("mix_10_20", str(dota_dir), api.api)
                 js_calls = [c[0][0] for c in mock_window.evaluate_js.call_args_list]
                 self.assertIn("window.__lsslauncher_on_mix_done?.()", js_calls)
+                self.assertEqual(api.get_mix_status()["stage"], "success")
 
     def test_start_mix_rejects_same_pack_id(self):
         with TemporaryDirectory() as temp_dir:

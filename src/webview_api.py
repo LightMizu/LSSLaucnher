@@ -119,6 +119,14 @@ class PyWebAPI:
         if window is not None:
             window.evaluate_js(script)
 
+    def _play_notification_sound(self):
+        if not self.get_settings().get("soundEnabled"):
+            return
+        try:
+            playsound(sound_path)
+        except Exception as e:
+            logger.warning(f"Failed to play notification sound: {e}")
+
     # =====================
     # GENERAL
     # =====================
@@ -682,8 +690,7 @@ class PyWebAPI:
                 self._save_state()
                 self._invalidate_cache()
 
-                if self.get_settings().get("soundEnabled"):
-                    playsound(sound_path)
+                self._play_notification_sound()
 
                 self._update_mix_state(
                     run_id=run_id,
@@ -806,8 +813,7 @@ class PyWebAPI:
                     return
 
                 self._eval_js(f"window.__lsslauncher_on_download_done?.({js_id})")
-                if self.get_settings().get("soundEnabled"):
-                    playsound(sound_path)
+                self._play_notification_sound()
                 self._invalidate_cache()
 
             except Exception as e:
