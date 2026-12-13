@@ -13,6 +13,7 @@ concurrency:
 
 env:
   PYTHON_VERSION: 3.13.7
+  UV_PYTHON: "3.13.7"
   PYTHONUTF8: 1
   UV_NO_PROGRESS: 1
 
@@ -41,7 +42,7 @@ jobs:
         uses: astral-sh/setup-uv@v4
 
       - name: Install Python dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --python 3.13.7
 
       - name: Run Python tests (unit, integration, e2e)
         run: uv run python -m unittest discover -s tests -v
@@ -71,7 +72,7 @@ jobs:
         run: go build -o packmerger.exe .
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --python 3.13.7
 
       - name: Build launcher
         run: uv run pyinstaller lsslauncher.spec
