@@ -298,7 +298,11 @@ class PyWebAPI:
         hwid = get_hwid()
 
         status = self.api.get_token(username, password, hwid)
-        if status == 200 and remember:
+        if status == 0:
+            self._eval_js(
+                "window.__lsslauncher_set_modal?.(true, 'Нет подключения к интернету или сервер недоступен. Проверьте соединение или включите VPN.')"
+            )
+        elif status == 200 and remember:
             self.state["token"] = self.api.token
             self._save_state()
         return status
@@ -791,6 +795,10 @@ class PyWebAPI:
                 status, file_info = self.api.get_file(int(id))
                 js_id = json.dumps(id)
                 if status != 200:
+                    if status == 0:
+                        self._eval_js(
+                            "window.__lsslauncher_set_modal?.(true, 'Нет подключения к интернету или сервер недоступен. Проверьте соединение или включите VPN.')"
+                        )
                     self._eval_js(
                         f"window.__lsslauncher_on_download_error?.({js_id}, 'file info error')"
                     )
@@ -818,6 +826,9 @@ class PyWebAPI:
 
             except Exception as e:
                 logger.error(f"Download pack failed: {e}")
+                self._eval_js(
+                    "window.__lsslauncher_set_modal?.(true, 'Нет подключения к интернету или не удалось скачать файл. Проверьте соединение или включите VPN.')"
+                )
                 self._eval_js(
                     f"window.__lsslauncher_on_download_error?.({json.dumps(id)}, 'error')"
                 )
@@ -1014,6 +1025,9 @@ class PyWebAPI:
         self._save_state()
         return {"ok": True, "sound_enabled": self.state["sound_enabled"]}
 
+    def set_sound_enabled(self, enabled: bool):
+        return self.on_change_sound(enabled)
+
     def save_settings(self, settings: Dict[str, Any]):
         if not isinstance(settings, dict):
             return {"ok": False, "error": "settings_must_be_object"}
@@ -1026,10 +1040,13 @@ class PyWebAPI:
         self.state["settings"] = current
 
         # Keep top-level keys synced when present in settings payload.
-        if "dota_path" in settings and isinstance(settings["dota_path"], str):
-            self.state["dota_path"] = settings["dota_path"]
+        dota_path = settings.get("dota_path") or settings.get("gameFolder")
+        if isinstance(dota_path, str) and dota_path.strip():
+            self.state["dota_path"] = dota_path.strip()
         if "sound_enabled" in settings:
             self.state["sound_enabled"] = bool(settings["sound_enabled"])
+        elif "soundEnabled" in settings:
+            self.state["sound_enabled"] = bool(settings["soundEnabled"])
 
         self._save_state()
         return {
