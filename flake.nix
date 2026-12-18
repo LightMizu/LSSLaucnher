@@ -60,9 +60,15 @@
           runHook preInstall
           mkdir -p "$out/share/lss-launcher" "$out/bin"
           cp -r src ui "$out/share/lss-launcher/"
+          if [ -d mods ]; then
+            cp -r mods "$out/share/lss-launcher/"
+          fi
           makeWrapper ${python}/bin/python "$out/bin/lss-launcher" \
             "''${qtWrapperArgs[@]}" \
             --set QT_API pyqt6 \
+            --set PYWEBVIEW_GUI qt \
+            --set-default QT_QPA_PLATFORM xcb \
+            --set-default QTWEBENGINE_CHROMIUM_FLAGS "--enable-gpu-rasterization --ignore-gpu-blocklist --no-sandbox" \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.mpv packmerger ]} \
             --add-flags "$out/share/lss-launcher/src/main.py"
           runHook postInstall
@@ -80,6 +86,9 @@
         packages = [ python pkgs.mpv pkgs.go packmerger ];
         shellHook = ''
           export QT_API=pyqt6
+          export PYWEBVIEW_GUI=qt
+          export QT_QPA_PLATFORM="''${QT_QPA_PLATFORM:-xcb}"
+          export QTWEBENGINE_CHROMIUM_FLAGS="''${QTWEBENGINE_CHROMIUM_FLAGS:---enable-gpu-rasterization --ignore-gpu-blocklist --no-sandbox}"
           export QT_PLUGIN_PATH="${pkgs.qt6.qtbase}/lib/qt-6/plugins:${pkgs.qt6.qtwayland}/lib/qt-6/plugins''${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
         '';
       };

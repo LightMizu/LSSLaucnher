@@ -1,4 +1,5 @@
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -6,6 +7,20 @@ from pathlib import Path
 current_dir = Path(__file__).parent
 if str(current_dir) not in sys.path:
     sys.path.append(str(current_dir))
+
+# Configure Qt6 WebEngine cleanly on Linux before importing pywebview/Qt:
+# - forces pywebview to use Qt6 (avoids missing GTK `gi` traceback);
+# - uses xcb (XWayland) when DISPLAY is present so NVIDIA hardware GPU acceleration
+#   works in Qt6 WebEngine without Wayland GBM failures.
+if platform.system() == "Linux":
+    os.environ.setdefault("PYWEBVIEW_GUI", "qt")
+    os.environ.setdefault("QT_API", "pyqt6")
+    if os.environ.get("DISPLAY"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+    os.environ.setdefault(
+        "QTWEBENGINE_CHROMIUM_FLAGS",
+        "--enable-gpu-rasterization --ignore-gpu-blocklist --no-sandbox",
+    )
 
 import webview
 from loguru import logger
@@ -53,7 +68,10 @@ def main():
     )
 
     # Enable dev tools for debugging
-    webview.start(debug=False, http_server=True)
+    start_kwargs = {"debug": False, "http_server": True}
+    if platform.system() == "Linux":
+        start_kwargs["gui"] = os.environ.get("PYWEBVIEW_GUI", "qt")
+    webview.start(**start_kwargs)
 
 
 if __name__ == "__main__":

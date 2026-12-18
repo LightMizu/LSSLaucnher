@@ -237,3 +237,111 @@ class API:
         except Exception as e:
             logger.error(f" Failed to get task {e}")
             return 0, {}
+
+    def get_custom_mods(
+        self, category: Optional[str] = None, skip: int = 0, limit: int = 200
+    ) -> Tuple[int, List[dict]]:
+        if not self.token:
+            return 401, []
+        headers = {
+            "accept": "application/json",
+            "Authorization": self.token,
+        }
+        params: dict = {"skip": skip, "limit": limit}
+        if category:
+            params["category"] = category
+        try:
+            response = requests.get(
+                f"{URL}/mods/", headers=headers, params=params, timeout=20
+            )
+            if response.status_code == 200:
+                data = response.json()
+                return 200, data if isinstance(data, list) else []
+            return response.status_code, []
+        except requests.RequestException as e:
+            logger.error(f"Failed to fetch custom mods: {e}")
+            return 0, []
+
+    def get_custom_mod(self, mod_id: int) -> Tuple[int, dict]:
+        if not self.token:
+            return 401, {}
+        headers = {
+            "accept": "application/json",
+            "Authorization": self.token,
+        }
+        try:
+            response = requests.get(
+                f"{URL}/mods/{mod_id}", headers=headers, timeout=20
+            )
+            return response.status_code, response.json()
+        except requests.RequestException as e:
+            logger.error(f"Failed to fetch custom mod {mod_id}: {e}")
+            return 0, {}
+
+    def upload_custom_mod(
+        self,
+        category: str,
+        name: str,
+        file_path: str,
+        preview_path: Optional[str] = None,
+    ) -> Tuple[int, dict]:
+        if not self.token:
+            return 401, {"detail": "Требуется авторизация"}
+        headers = {
+            "accept": "application/json",
+            "Authorization": self.token,
+        }
+        mod_p = Path(file_path)
+        data = {"category": category, "name": name}
+        handles = []
+        try:
+            mod_f = open(mod_p, "rb")
+            handles.append(mod_f)
+            files = {"file": (mod_p.name, mod_f, "application/octet-stream")}
+            if preview_path:
+                prev_p = Path(preview_path)
+                if prev_p.is_file():
+                    prev_f = open(prev_p, "rb")
+                    handles.append(prev_f)
+                    files["preview"] = (prev_p.name, prev_f, "application/octet-stream")
+            response = requests.post(
+                f"{URL}/mods/upload",
+                headers=headers,
+                data=data,
+                files=files,
+                timeout=180,
+            )
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {"detail": response.text[:200]}
+            return response.status_code, payload
+        except requests.RequestException as e:
+            logger.error(f"Failed to upload custom mod: {e}")
+            return 0, {"detail": str(e)}
+        finally:
+            for h in handles:
+                try:
+                    h.close()
+                except OSError:
+                    pass
+
+    def delete_custom_mod(self, mod_id: int) -> Tuple[int, dict]:
+        if not self.token:
+            return 401, {"detail": "Требуется авторизация"}
+        headers = {
+            "accept": "application/json",
+            "Authorization": self.token,
+        }
+        try:
+            response = requests.delete(
+                f"{URL}/mods/{mod_id}", headers=headers, timeout=20
+            )
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            return response.status_code, payload
+        except requests.RequestException as e:
+            logger.error(f"Failed to delete custom mod {mod_id}: {e}")
+            return 0, {"detail": str(e)}

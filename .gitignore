@@ -187,3 +187,7 @@ persistence.json
 result
 packmerger/packmerger
 packmerger/packmerger.exe
+frontend/node_modules/
+frontend/dist/
+cache/
+custom_mods/
