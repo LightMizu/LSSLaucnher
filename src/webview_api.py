@@ -82,6 +82,9 @@ class PyWebAPI:
         self._api_mods_cache: Dict[str, Dict[str, Any]] = {}
         self._cached_user_token: Optional[str] = None
         self._cached_user_role: Optional[str] = None
+        self._font_preview_files: Dict[str, tuple[Path, str]] = {}
+        self._font_preview_port: Optional[int] = None
+        self._font_preview_lock = threading.Lock()
 
     def _load_state(self) -> Dict[str, Any]:
         if PERSISTENCE_FILE.exists():
@@ -1191,6 +1194,182 @@ class PyWebAPI:
         for item in api_entries:
             item["installed"] = item.get("id") in installed
         return api_entries
+
+    def get_font_preview_data_url(self, mod_id: str) -> Dict[str, Any]:
+        """Download/cache a font mod from R2 and return a base64 data URL of its .ttf/.otf for live preview."""
+        entry = self._api_mods_cache.get(mod_id)
+        if not entry and isinstance(mod_id, str) and mod_id.startswith("api-mod-") and self.api.token:
+            try:
+                api_id = int(mod_id.removeprefix("api-mod-"))
+                status, fresh = self.api.get_custom_mod(api_id)
+                if status == 200 and isinstance(fresh, dict) and fresh.get("id") is not None:
+                    entry = self._map_api_mod(fresh)
+                    self._api_mods_cache[entry["id"]] = entry
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        if not entry:
+            return {"ok": False, "error": "Шрифт не найден."}
+
+        try:
+            src_file = self._resolve_mod_source_file(entry, self._get_mods_root())
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        if not src_file or not src_file.is_file():
+            return {"ok": False, "error": "Не удалось загрузить файл шрифта."}
+
+        suffix = src_file.suffix.lower()
+        raw_font: Optional[bytes] = None
+        mime = "font/ttf"
+        if suffix in {".ttf", ".otf"}:
+            raw_font = src_file.read_bytes()
+            mime = "font/otf" if suffix == ".otf" else "font/ttf"
+        elif suffix == ".zip":
+            try:
+                with zipfile.ZipFile(src_file, "r") as zf:
+                    font_members = [
+                        m for m in zf.namelist()
+                        if not m.endswith("/") and m.lower().endswith((".ttf", ".otf"))
+                    ]
+                    if font_members:
+                        # Prefer radiance/regular weight when multiple fonts exist in a Dota font pack
+                        def _score(m: str) -> tuple:
+                            low = Path(m).name.lower()
+                            return (
+                                0 if "radiance" in low else 1,
+                                0 if ("regular" in low or "medium" in low or "-" not in low) else 1,
+                                len(low),
+                            )
+
+                        chosen = sorted(font_members, key=_score)[0]
+                        raw_font = zf.read(chosen)
+                        mime = "font/otf" if chosen.lower().endswith(".otf") else "font/ttf"
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        if not raw_font:
+            return {"ok": False, "error": "В архиве не найден файл .ttf или .otf."}
+
+        raw_font = self._sanitize_sfnt_for_browser(raw_font)
+        safe_fam = f"lss-preview-{mod_id}".replace(" ", "-")
+        # For large fonts (>4 MB, e.g. 55 MB CJK-extended Nothing Font), serve over
+        # an ephemeral loopback HTTP server instead of base64 IPC or blocked file:// URIs.
+        if len(raw_font) > 4 * 1024 * 1024:
+            ext = ".otf" if mime == "font/otf" else ".ttf"
+            cache_dir = Path(get_folder()) / "cache" / "font_previews"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out_font = cache_dir / f"{safe_fam}{ext}"
+            if not out_font.is_file() or out_font.stat().st_size != len(raw_font):
+                out_font.write_bytes(raw_font)
+            port = self._ensure_font_preview_server()
+            self._font_preview_files[safe_fam] = (out_font, mime)
+            return {
+                "ok": True,
+                "dataUrl": f"http://127.0.0.1:{port}/{safe_fam}",
+                "fontFamily": safe_fam,
+            }
+
+        b64 = base64.b64encode(raw_font).decode("ascii")
+        return {
+            "ok": True,
+            "dataUrl": f"data:{mime};base64,{b64}",
+            "fontFamily": safe_fam,
+        }
+
+    def _ensure_font_preview_server(self) -> int:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        with self._font_preview_lock:
+            if self._font_preview_port is not None:
+                return self._font_preview_port
+
+            registry = self._font_preview_files
+
+            class _FontPreviewHandler(BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    key = self.path.lstrip("/").split("?", 1)[0]
+                    item = registry.get(key)
+                    if not item or not item[0].is_file():
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    fpath, content_type = item
+                    data = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _FontPreviewHandler)
+            port = int(srv.server_address[1])
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            self._font_preview_port = port
+            return port
+
+    @staticmethod
+    def _sanitize_sfnt_for_browser(raw_font: bytes) -> bytes:
+        """Fix truncated OS/2 version headers (e.g. version=5 with 96-byte length)
+        commonly found in Dota 2 font mods so Chromium OTS accepts them for preview.
+        """
+        import struct
+
+        if len(raw_font) < 12:
+            return raw_font
+        sfnt, num_tables = struct.unpack_from(">4sH", raw_font, 0)
+        if sfnt not in (b"OTTO", b"\x00\x01\x00\x00", b"true", b"typ1"):
+            return raw_font
+        if 12 + num_tables * 16 > len(raw_font):
+            return raw_font
+
+        buf = bytearray(raw_font)
+        modified = False
+        head_offset: Optional[int] = None
+        head_length = 0
+
+        def _calc_checksum(data: memoryview) -> int:
+            pad = (-len(data)) & 3
+            padded = bytes(data) + (b"\x00" * pad)
+            total = 0
+            for (val,) in struct.iter_unpack(">I", padded):
+                total = (total + val) & 0xFFFFFFFF
+            return total
+
+        for i in range(num_tables):
+            rec_off = 12 + i * 16
+            tag, _csum, offset, length = struct.unpack_from(">4sIII", buf, rec_off)
+            if offset + length > len(buf):
+                continue
+            if tag == b"head" and length >= 12:
+                head_offset = offset
+                head_length = length
+            elif tag == b"OS/2" and length >= 2:
+                ver = struct.unpack_from(">H", buf, offset)[0]
+                target_ver = ver
+                if ver >= 5 and length < 100:
+                    target_ver = 4 if length >= 96 else (1 if length >= 86 else 0)
+                elif ver in (2, 3, 4) and length < 96:
+                    target_ver = 1 if length >= 86 else 0
+                elif ver == 1 and length < 86:
+                    target_ver = 0
+                if target_ver != ver:
+                    struct.pack_into(">H", buf, offset, target_ver)
+                    new_csum = _calc_checksum(memoryview(buf)[offset : offset + length])
+                    struct.pack_into(">I", buf, rec_off + 4, new_csum)
+                    modified = True
+
+        if modified and head_offset is not None and head_length >= 12:
+            struct.pack_into(">I", buf, head_offset + 8, 0)
+            whole_sum = _calc_checksum(memoryview(buf))
+            adj = (0xB1B0AFBA - whole_sum) & 0xFFFFFFFF
+            struct.pack_into(">I", buf, head_offset + 8, adj)
+
+        return bytes(buf) if modified else raw_font
 
     def pick_mod_file(self, kind: str = "mod") -> Dict[str, Any]:
         window = self._get_window()

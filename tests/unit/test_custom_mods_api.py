@@ -161,6 +161,24 @@ class CustomModsAPITests(unittest.TestCase):
                     (vpk_dir / "pak10_dir.vpk").read_bytes(), b"downloaded-vpk-bytes"
                 )
 
+    def test_sanitize_sfnt_downgrades_os2_v5_with_96_bytes(self):
+        import struct
+
+        # Build minimal SFNT with 'head' (54B) and 'OS/2' (96B claiming version 5)
+        head_data = bytearray(54)
+        os2_data = bytearray(96)
+        struct.pack_into(">H", os2_data, 0, 5)  # invalid v5 with 96 bytes
+
+        header = struct.pack(">4sHHHH", b"OTTO", 2, 32, 1, 0)
+        head_off = 12 + 2 * 16
+        os2_off = head_off + 56  # 4-byte aligned
+        rec_head = struct.pack(">4sIII", b"head", 0, head_off, len(head_data))
+        rec_os2 = struct.pack(">4sIII", b"OS/2", 0, os2_off, len(os2_data))
+        raw = header + rec_head + rec_os2 + bytes(head_data) + b"\x00\x00" + bytes(os2_data)
+
+        fixed = webview_api.PyWebAPI._sanitize_sfnt_for_browser(raw)
+        self.assertEqual(struct.unpack_from(">H", fixed, os2_off)[0], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

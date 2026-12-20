@@ -1,1 +1,0 @@
-import{M as e,t}from"./core-C2eTYZ6u.js";import{t as n}from"./typography-Di4rlG9v.js";async function r(r){await n;let i=document.createElement(`canvas`).getContext(`2d`),a=t=>e(i,t);return{...r,configs:r.configs.map(e=>({...e,categories:t.pickSafeCategories(e.categories,a,{singles:!1})}))}}export{r as pickSafeGrid};

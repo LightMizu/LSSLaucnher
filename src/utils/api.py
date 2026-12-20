@@ -292,18 +292,107 @@ class API:
             "Authorization": self.token,
         }
         mod_p = Path(file_path)
+        if not mod_p.is_file():
+            return 400, {"detail": "Файл мода не найден"}
+
+        prev_p = Path(preview_path) if preview_path else None
+        if prev_p is not None and not prev_p.is_file():
+            prev_p = None
+
+        # Prefer direct-to-R2 presigned PUT flow so files >100 MB bypass Cloudflare proxy limits
+        try:
+            init_payload: dict = {
+                "filename": mod_p.name,
+                "category": category,
+                "size": mod_p.stat().st_size,
+                "content_type": "application/octet-stream",
+            }
+            if prev_p is not None:
+                init_payload["preview_filename"] = prev_p.name
+                init_payload["preview_size"] = prev_p.stat().st_size
+                init_payload["preview_content_type"] = "application/octet-stream"
+
+            init_resp = requests.post(
+                f"{URL}/mods/upload-init",
+                headers={**headers, "Content-Type": "application/json"},
+                json=init_payload,
+                timeout=30,
+            )
+            if init_resp.status_code == 200:
+                init_data = init_resp.json()
+                if prev_p is not None and init_data.get("preview_upload_url"):
+                    with open(prev_p, "rb") as prev_f:
+                        p_put = requests.put(
+                            init_data["preview_upload_url"],
+                            data=prev_f,
+                            headers={
+                                "Content-Type": init_data.get("preview_content_type")
+                                or "image/png"
+                            },
+                            timeout=120,
+                        )
+                    if not (200 <= p_put.status_code < 300):
+                        return p_put.status_code, {
+                            "detail": f"Ошибка загрузки превью в R2: HTTP {p_put.status_code}"
+                        }
+
+                with open(mod_p, "rb") as mod_f:
+                    m_put = requests.put(
+                        init_data["upload_url"],
+                        data=mod_f,
+                        headers={
+                            "Content-Type": init_data.get("content_type")
+                            or "application/octet-stream"
+                        },
+                        timeout=600,
+                    )
+                if not (200 <= m_put.status_code < 300):
+                    return m_put.status_code, {
+                        "detail": f"Ошибка прямой загрузки мода в R2: HTTP {m_put.status_code}"
+                    }
+
+                etag = (m_put.headers.get("ETag") or "").strip('"')
+                comp_resp = requests.post(
+                    f"{URL}/mods/upload-complete",
+                    headers={**headers, "Content-Type": "application/json"},
+                    json={
+                        "name": name,
+                        "category": init_data.get("category") or category,
+                        "filename": mod_p.name,
+                        "file_type": init_data.get("file_type"),
+                        "s3_key": init_data["s3_key"],
+                        "preview_s3_key": init_data.get("preview_s3_key"),
+                        "md5": etag,
+                        "is_public": True,
+                    },
+                    timeout=30,
+                )
+                try:
+                    comp_payload = comp_resp.json()
+                except Exception:
+                    comp_payload = {"detail": comp_resp.text[:200]}
+                return comp_resp.status_code, comp_payload
+            elif init_resp.status_code != 404:
+                try:
+                    err_payload = init_resp.json()
+                except Exception:
+                    err_payload = {"detail": init_resp.text[:200]}
+                return init_resp.status_code, err_payload
+        except requests.RequestException as e:
+            logger.error(f"Direct R2 mod upload failed: {e}")
+            return 0, {"detail": str(e)}
+
+        # Legacy multipart fallback if server does not yet expose /mods/upload-init
         data = {"category": category, "name": name}
         handles = []
         try:
             mod_f = open(mod_p, "rb")
             handles.append(mod_f)
             files = {"file": (mod_p.name, mod_f, "application/octet-stream")}
-            if preview_path:
-                prev_p = Path(preview_path)
-                if prev_p.is_file():
-                    prev_f = open(prev_p, "rb")
-                    handles.append(prev_f)
-                    files["preview"] = (prev_p.name, prev_f, "application/octet-stream")
+            if prev_p is not None:
+                prev_f = open(prev_p, "rb")
+                handles.append(prev_f)
+                files["preview"] = (prev_p.name, prev_f, "application/octet-stream")
             response = requests.post(
                 f"{URL}/mods/upload",
                 headers=headers,
