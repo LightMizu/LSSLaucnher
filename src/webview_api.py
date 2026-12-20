@@ -35,6 +35,7 @@ from utils.install_pack import (
     install_pack as install_pack_func,
 )
 from utils.pack_merger import PackMergerError, merge_packs_locally
+from utils.vpk_stripper import sync_base_pack_overrides
 
 PERSISTENCE_FILE = Path(get_folder()) / "persistence.json"
 current_dir = Path(__file__).parent
@@ -1166,19 +1167,10 @@ class PyWebAPI:
         return False
 
     def get_local_mods(self) -> List[Dict[str, Any]]:
-        mods_root = self._get_mods_root()
-        catalog_path = mods_root / "catalog.json"
-        catalog_items: List[Dict[str, Any]] = []
-        if catalog_path.is_file():
-            try:
-                catalog_items = json.loads(catalog_path.read_text(encoding="utf-8"))
-            except Exception as e:
-                logger.error(f"Failed to read mods catalog: {e}")
-
         api_entries: List[Dict[str, Any]] = []
         if self.api.token:
             try:
-                status, raw_mods = self.api.get_custom_mods()
+                status, raw_mods = self.api.get_custom_mods(limit=500)
                 if status == 200 and isinstance(raw_mods, list):
                     new_cache: Dict[str, Dict[str, Any]] = {}
                     for raw in raw_mods:
@@ -1191,25 +1183,14 @@ class PyWebAPI:
                 elif self._api_mods_cache:
                     api_entries = list(self._api_mods_cache.values())
             except Exception as e:
-                logger.warning(f"Failed to fetch custom mods from API: {e}")
+                logger.warning(f"Failed to fetch mods catalog from API: {e}")
                 if self._api_mods_cache:
                     api_entries = list(self._api_mods_cache.values())
 
-        local_custom_entries: List[Dict[str, Any]] = []
-        for ci in self._load_custom_mods_raw():
-            entry = dict(ci)
-            entry["isCustom"] = True
-            preview_file = entry.get("previewPath")
-            if preview_file:
-                data_url = self._encode_preview_data_url(Path(preview_file))
-                entry["previews"] = [data_url] if data_url else []
-            local_custom_entries.append(entry)
-
-        items = api_entries + local_custom_entries + catalog_items
         installed = set(self.state.get("installed_local_mods", []))
-        for item in items:
+        for item in api_entries:
             item["installed"] = item.get("id") in installed
-        return items
+        return api_entries
 
     def pick_mod_file(self, kind: str = "mod") -> Dict[str, Any]:
         window = self._get_window()
@@ -1250,6 +1231,7 @@ class PyWebAPI:
             }
 
         cat_slug_map = {
+            "Фоны": "backgrounds",
             "Худы": "huds",
             "Шейдеры": "shaders",
             "Карты": "maps",
@@ -1257,9 +1239,9 @@ class PyWebAPI:
             "Оптимизация": "optimization",
             "Клики": "clicks",
             "Денай": "deny",
-            "Пинги и голос": "pings",
             "Интерфейс": "interface",
             "Шрифты": "fonts",
+            "Darkness": "darkness",
         }
         cat_ru = category if category in cat_slug_map else "Интерфейс"
 
@@ -1267,7 +1249,8 @@ class PyWebAPI:
         if not src.is_file():
             return {"ok": False, "error": "Выбранный файл мода не найден."}
         ext = src.suffix.lower().lstrip(".")
-        if ext not in {"vpk", "zip", "ttf", "otf"}:
+        allowed_exts = {"vpk", "zip", "ttf", "otf"}
+        if ext not in allowed_exts:
             return {
                 "ok": False,
                 "error": "Поддерживаются только файлы .vpk, .zip, .ttf и .otf.",
@@ -1482,6 +1465,8 @@ class PyWebAPI:
 
         slot = 10
         installed: List[str] = []
+        has_hud_mod = False
+        has_bg_mod = False
         fonts_dir = vpk_folder / "panorama" / "fonts"
         dota_fonts_dir = Path(dota_path) / "game" / "dota" / "panorama" / "fonts"
 
@@ -1497,6 +1482,13 @@ class PyWebAPI:
             if not src_file or not src_file.is_file():
                 logger.warning(f"Mod file missing for {mod_id}")
                 continue
+
+            cat_slug = str(entry.get("categorySlug") or "").lower()
+            cat_name = str(entry.get("category") or "")
+            if cat_slug == "huds" or cat_name == "Худы":
+                has_hud_mod = True
+            elif cat_slug == "backgrounds" or cat_name == "Фоны":
+                has_bg_mod = True
 
             suffix = src_file.suffix.lower()
             if suffix == ".vpk":
@@ -1549,9 +1541,18 @@ class PyWebAPI:
                             self._clear_fontconfig_cache()
                             installed.append(mod_id)
 
+        try:
+            sync_base_pack_overrides(
+                vpk_folder,
+                force_strip_background=has_bg_mod,
+                force_strip_hud=has_hud_mod,
+            )
+        except Exception as e:
+            logger.error(f"Failed to sync base pack overrides after mod install: {e}")
+
         self.state["installed_local_mods"] = installed
         self._save_state()
-        logger.success(f"Installed {len(installed)} local customization mods")
+        logger.success(f"Installed {len(installed)} customization mods")
         return {"ok": True, "installed": installed}
 
     def _find_steam_userdata_cfg_dirs(self) -> List[Path]:
@@ -1758,8 +1759,13 @@ class PyWebAPI:
         if written_fonts > 0:
             self._clear_fontconfig_cache()
 
+        try:
+            sync_base_pack_overrides(vpk_folder)
+        except Exception as e:
+            logger.error(f"Failed to sync base pack overrides after customizer install: {e}")
+
         logger.success(
-            f"Installed GridStudio pack: paks={written_paks}, cursors={written_cursors}, fonts={written_fonts}"
+            f"Installed customization pack: paks={written_paks}, cursors={written_cursors}, fonts={written_fonts}"
         )
         return {
             "ok": True,
@@ -1786,6 +1792,10 @@ class PyWebAPI:
         cursor_dir = vpk_folder / "resource" / "cursor"
         if cursor_dir.is_dir():
             shutil.rmtree(cursor_dir, ignore_errors=True)
+        try:
+            sync_base_pack_overrides(vpk_folder)
+        except Exception as e:
+            logger.error(f"Failed to restore base pack overrides after removing customizer: {e}")
         return {"ok": True}
 
     def install_hero_grid_json(self, raw_json: str) -> Dict[str, Any]:

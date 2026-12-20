@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import zipfile
 from utils.dota_patcher import restore_dota, patch_dota as patch_d, DOTA_MOD_FOLDER
+from utils.vpk_stripper import clear_base_pack_backup
 from utils.helpers import get_folder
 from pathlib import Path
 from shutil import copyfileobj
@@ -123,6 +124,7 @@ def _clear_installed_vpks(vpk_folder: Path):
     for existing_vpk in vpk_folder.glob("*.vpk"):
         logger.info(f"Removing previously installed pack file '{existing_vpk.name}'")
         existing_vpk.unlink()
+    clear_base_pack_backup(vpk_folder)
 
 
 def _install_single_vpk(vpk_file: Path, vpk_folder: Path) -> list[Path]:

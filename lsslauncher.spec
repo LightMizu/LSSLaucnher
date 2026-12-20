@@ -11,7 +11,7 @@ a = Analysis(
     ["src/main.py"],
     pathex=["src"],
     binaries=packmerger_binaries,
-    datas=[("src/assets", "assets"), ("ui", "ui"), ("mods", "mods")],
+    datas=[("src/assets", "assets"), ("ui", "ui")],
     hiddenimports=["webview_api"],
     hookspath=[],
     hooksconfig={},
