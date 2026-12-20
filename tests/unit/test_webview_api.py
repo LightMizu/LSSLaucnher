@@ -52,21 +52,35 @@ class WebViewAPIUnitTests(unittest.TestCase):
         with TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
             packs_dir = base / "packs"
+            cache_dir = base / "cache" / "api_mods"
             api = self._make_api(base)
             api.files_cache = [{"id": 1}]
+            api._api_mods_cache = {"api-mod-1": {"id": "api-mod-1"}}
+            api.state["installed_packs"] = ["1"]
 
-            with patch.object(webview_api, "APP_DATA_PATH", str(packs_dir)):
+            with patch.object(webview_api, "APP_DATA_PATH", str(packs_dir)), patch.object(
+                webview_api, "get_folder", return_value=str(base)
+            ):
                 res_missing = api.delete_cache()
                 self.assertEqual(res_missing, {"ok": True})
                 self.assertIsNone(api.files_cache)
+                self.assertEqual(api.state["installed_packs"], [])
+                self.assertEqual(api._api_mods_cache, {})
 
                 packs_dir.mkdir()
                 (packs_dir / "file1").write_bytes(b"abc")
+                cache_dir.mkdir(parents=True)
+                (cache_dir / "mod.vpk").write_bytes(b"xyz")
                 api.files_cache = [{"id": 1}]
+                api._api_mods_cache = {"api-mod-2": {"id": "api-mod-2"}}
+                api.state["installed_packs"] = ["2"]
                 res_existing = api.delete_cache()
                 self.assertEqual(res_existing, {"ok": True})
                 self.assertFalse(packs_dir.exists())
+                self.assertFalse((base / "cache").exists())
                 self.assertIsNone(api.files_cache)
+                self.assertEqual(api.state["installed_packs"], [])
+                self.assertEqual(api._api_mods_cache, {})
 
     def test_install_pack_distinguishes_missing_pack_vs_invalid_dota_dir(self):
         with TemporaryDirectory() as temp_dir:

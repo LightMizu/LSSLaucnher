@@ -216,9 +216,24 @@ class PyWebAPI:
 
     def delete_cache(self):
         try:
+            def _handle_remove_readonly(func, path, _exc_info):
+                try:
+                    os.chmod(path, 0o700)
+                    func(path)
+                except OSError:
+                    pass
+
             packs_path = Path(APP_DATA_PATH)
             if packs_path.exists():
-                shutil.rmtree(packs_path)
+                shutil.rmtree(packs_path, onerror=_handle_remove_readonly)
+
+            cache_path = Path(get_folder()) / "cache"
+            if cache_path.exists():
+                shutil.rmtree(cache_path, onerror=_handle_remove_readonly)
+
+            self.state["installed_packs"] = []
+            self._save_state()
+            self._api_mods_cache.clear()
             self._invalidate_cache()
             return {"ok": True}
         except Exception as e:
