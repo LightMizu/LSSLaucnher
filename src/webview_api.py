@@ -85,6 +85,7 @@ class PyWebAPI:
         self._font_preview_files: Dict[str, tuple[Path, str]] = {}
         self._font_preview_port: Optional[int] = None
         self._font_preview_lock = threading.Lock()
+        self._is_fullscreen = False
 
     def _load_state(self) -> Dict[str, Any]:
         if PERSISTENCE_FILE.exists():
@@ -774,6 +775,14 @@ class PyWebAPI:
         window = self._get_window()
         if window is not None:
             window.minimize()
+
+    def toggle_fullscreen(self) -> bool:
+        window = self._get_window()
+        if window is None:
+            return False
+        window.toggle_fullscreen()
+        self._is_fullscreen = not getattr(self, "_is_fullscreen", False)
+        return self._is_fullscreen
 
     def launch_game(self):
         launch_dota()

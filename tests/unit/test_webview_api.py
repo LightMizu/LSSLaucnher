@@ -453,6 +453,20 @@ class WebViewAPIUnitTests(unittest.TestCase):
             self.assertEqual(api.get_mix_status()["stage"], "idle")
             self.assertIsNone(api.current_mix_output)
 
+    def test_toggle_fullscreen_updates_state_and_calls_window(self):
+        with TemporaryDirectory() as temp_dir:
+            api = self._make_api(Path(temp_dir))
+            mock_window = MagicMock()
+
+            with patch.object(api, "_get_window", return_value=mock_window):
+                self.assertTrue(api.toggle_fullscreen())
+                self.assertFalse(api.toggle_fullscreen())
+
+            self.assertEqual(mock_window.toggle_fullscreen.call_count, 2)
+
+            with patch.object(api, "_get_window", return_value=None):
+                self.assertFalse(api.toggle_fullscreen())
+
 
 if __name__ == "__main__":
     unittest.main()
